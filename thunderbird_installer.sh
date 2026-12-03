@@ -63,13 +63,16 @@ need_net() {
 VERSIONS_JSON=${VERSIONS_JSON:-}
 
 load_versions() {
+  local source_name
   if [[ -n ${VERSIONS_FILE:-} && -r $VERSIONS_FILE ]]; then
+    source_name=$VERSIONS_FILE
     VERSIONS_JSON=$(cat "$VERSIONS_FILE") || die "cannot read $VERSIONS_FILE"
-    return 0
+  else
+    need_net
+    source_name="$PRODUCT_DETAILS_URL/thunderbird_versions.json"
+    VERSIONS_JSON=$(curl -fsSL "$source_name") || die "failed to fetch $source_name"
   fi
-  need_net
-  VERSIONS_JSON=$(curl -fsSL "$PRODUCT_DETAILS_URL/thunderbird_versions.json") ||
-    die "failed to fetch $PRODUCT_DETAILS_URL/thunderbird_versions.json"
+  [[ $VERSIONS_JSON =~ [^[:space:]] ]] || die "empty response from $source_name"
 }
 
 json_string() {
