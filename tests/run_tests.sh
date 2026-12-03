@@ -579,5 +579,57 @@ unset OLD_PATH
 rm -rf "$T6"
 unset T T6
 
+T7=$(mktemp -d)
+OLD7=("$THUNDERBIRD_INSTALL_DIR" "$BIN_DIR" "$APPLICATIONS_DIR")
+OLD7_SUDO=("${SUDO[@]+"${SUDO[@]}"}")
+for c in thunderbird thunderbird-esr thunderbird-beta; do
+  valid_channel "$c"; assert_eq "0" "$?" "valid_channel accepts $c"
+done
+for c in "" ../victim ../../etc thunderbird/ Thunderbird thunderbird-nightly "thunderbird "; do
+  valid_channel "$c"; assert_eq "1" "$?" "valid_channel rejects '$c'"
+done
+
+mkdir -p "$T7/opt/thunderbird" "$T7/opt/thunderbird.previous" "$T7/bin" "$T7/apps" "$T7/victim"
+touch "$T7/bin/thunderbird" "$T7/apps/thunderbird.desktop" "$T7/opt/thunderbird/f" "$T7/victim/keep"
+mkdir -p "$T7/opt/thunderbird-esr"
+{
+  THUNDERBIRD_INSTALL_DIR="$T7/opt" BIN_DIR="$T7/bin" APPLICATIONS_DIR="$T7/apps"; SUDO=(true)
+  OUT=$(uninstall_channel ../victim 2>&1); assert_eq "1" "$?" "hostile channel exits 1"
+  assert_not_contains "$OUT" "removed" "hostile channel removes nothing"
+  assert_fails "hostile channel rejected" uninstall_channel ../victim
+  assert_fails "empty channel rejected" uninstall_channel ""
+  SUDO=()
+  OUT=$(DRY_RUN=1 uninstall_channel thunderbird 2>&1); assert_eq "0" "$?" "dry-run uninstall exits 0"
+  assert_contains "$OUT" "rm -rf -- $T7/opt/thunderbird" "dry-run prints the planned rm"
+  assert_eq "yes" "$([[ -d $T7/opt/thunderbird && -e $T7/bin/thunderbird ]] && echo yes)" "dry-run removes nothing"
+  OUT=$(uninstall_channel thunderbird 2>&1); assert_eq "0" "$?" "uninstall exits 0"
+  assert_contains "$OUT" "removed $T7/bin/thunderbird" "reports removed symlink"
+  assert_contains "$OUT" "removed $T7/opt/thunderbird.previous" "reports removed .previous"
+  OUT=$(uninstall_channel thunderbird 2>&1); assert_eq "0" "$?" "second uninstall still exits 0"
+  assert_contains "$OUT" "not installed $T7/opt/thunderbird" "reports missing path"
+}
+assert_fails "install dir removed" test -d "$T7/opt/thunderbird"
+assert_fails "previous tree removed" test -d "$T7/opt/thunderbird.previous"
+assert_fails "symlink removed" test -e "$T7/bin/thunderbird"
+assert_fails "desktop removed" test -e "$T7/apps/thunderbird.desktop"
+assert_eq "yes" "$([[ -d $T7/victim && -e $T7/victim/keep ]] && echo yes)" "victim directory untouched"
+assert_eq "yes" "$([[ -d $T7/opt/thunderbird-esr ]] && echo yes)" "other channel untouched"
+
+mkdir -p "$T7/bin" "$T7/apps" "$T7/opt/thunderbird-beta"; touch "$T7/bin/thunderbird-beta"
+{
+  THUNDERBIRD_INSTALL_DIR="$T7/opt" BIN_DIR="$T7/bin" APPLICATIONS_DIR="$T7/apps"; SUDO=(false)
+  assert_fails "failed removal of an existing path fails" uninstall_channel thunderbird-beta
+}
+ln -s "$T7/nowhere" "$T7/bin/thunderbird-esr"
+{
+  THUNDERBIRD_INSTALL_DIR="$T7/opt" BIN_DIR="$T7/bin" APPLICATIONS_DIR="$T7/apps"; SUDO=()
+  uninstall_channel thunderbird-esr >/dev/null 2>&1; assert_eq "0" "$?" "dangling symlink is removed"
+}
+assert_fails "dangling symlink gone" test -L "$T7/bin/thunderbird-esr"
+THUNDERBIRD_INSTALL_DIR=${OLD7[0]} BIN_DIR=${OLD7[1]} APPLICATIONS_DIR=${OLD7[2]}
+SUDO=("${OLD7_SUDO[@]+"${OLD7_SUDO[@]}"}")
+rm -rf "$T7"
+unset T7 OLD7 OLD7_SUDO
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]
