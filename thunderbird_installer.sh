@@ -55,6 +55,58 @@ warn() {
   printf 'Warning: %s\n' "$*" >&2
 }
 
+need_net() {
+  [[ ${NO_NETWORK:-0} == 1 ]] && die "network access is required but NO_NETWORK=1 is set"
+  return 0
+}
+
+VERSIONS_JSON=${VERSIONS_JSON:-}
+
+load_versions() {
+  if [[ -n ${VERSIONS_FILE:-} && -r $VERSIONS_FILE ]]; then
+    VERSIONS_JSON=$(cat "$VERSIONS_FILE") || die "cannot read $VERSIONS_FILE"
+    return 0
+  fi
+  need_net
+  VERSIONS_JSON=$(curl -fsSL "$PRODUCT_DETAILS_URL/thunderbird_versions.json") ||
+    die "failed to fetch $PRODUCT_DETAILS_URL/thunderbird_versions.json"
+}
+
+json_string() {
+  printf '%s\n' "$1" |
+    sed -n 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' |
+    head -n1
+}
+
+channel_version() {
+  local key
+  case "$1" in
+    thunderbird) key=LATEST_THUNDERBIRD_VERSION ;;
+    thunderbird-esr) key=THUNDERBIRD_ESR ;;
+    thunderbird-beta) key=LATEST_THUNDERBIRD_DEVEL_VERSION ;;
+    *) die "unknown channel: $1" ;;
+  esac
+  json_string "$VERSIONS_JSON" "$key"
+}
+
+valid_version() {
+  case "$1" in
+    thunderbird) [[ $2 =~ ^[0-9]+(\.[0-9]+)*$ ]] ;;
+    thunderbird-esr) [[ $2 =~ ^[0-9]+(\.[0-9]+)*esr$ ]] ;;
+    thunderbird-beta) [[ $2 =~ ^[0-9]+(\.[0-9]+)*b[0-9]+$ ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+require_version() {
+  local channel=$1 version
+  [[ -n $VERSIONS_JSON ]] || load_versions
+  version=$(channel_version "$channel") || exit 1
+  [[ -n $version ]] || die "no version found for channel $channel"
+  valid_version "$channel" "$version" || die "invalid version '$version' for channel $channel"
+  printf '%s\n' "$version"
+}
+
 usage() {
   cat <<EOF
 Usage: $SCRIPT_FILENAME [options]
