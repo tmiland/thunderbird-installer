@@ -471,13 +471,17 @@ resolve_latest() {
 swap_install() {
   local staged=$1 target=$2 previous=$2.previous
   [[ -n $target ]] || die "swap_install: empty target"
+  if [[ ! -e $target && -e $previous ]]; then
+    as_root mv -T -- "$previous" "$target" || die "cannot recover the previous install from $previous"
+  fi
   as_root rm -rf -- "$previous" || die "cannot clear stale $previous"
   if [[ -e $target ]]; then
-    as_root mv -- "$target" "$previous" || die "cannot move $target aside"
+    as_root mv -T -- "$target" "$previous" || die "cannot move $target aside"
   fi
-  if ! as_root mv -- "$staged" "$target"; then
+  if ! as_root mv -T -- "$staged" "$target"; then
+    as_root rm -rf -- "$target" || warn "cannot remove partial $target"
     if [[ -e $previous ]]; then
-      as_root mv -- "$previous" "$target" ||
+      as_root mv -T -- "$previous" "$target" ||
         die "installing $target failed and restoring failed; previous install is at $previous"
     fi
     die "installing $target failed; previous install restored"
@@ -571,7 +575,7 @@ rollback_install() {
   local target=$1 backup=$2 channel=$3
   as_root rm -rf -- "$target" || warn "rollback: cannot remove $target"
   if [[ -e $target.previous ]]; then
-    as_root mv -- "$target.previous" "$target" ||
+    as_root mv -T -- "$target.previous" "$target" ||
       die "rollback failed; the previous install is at $target.previous"
   fi
   restore_path "$backup/link" "$BIN_DIR/$channel"
@@ -600,6 +604,31 @@ cleanup_staging() {
   return 0
 }
 
+plan_install() {
+  local channel=$1 version=$2 lang=$3 relpath url staging target dir
+  staging=${TMPDIR:-/tmp}/thunderbird-installer.XXXXXXXX
+  target=$THUNDERBIRD_INSTALL_DIR/$channel
+  if [[ $version == latest ]]; then
+    resolve_latest "$channel" "$lang"
+    version=$RESOLVED_VERSION
+    relpath=$RESOLVED_RELPATH
+  else
+    relpath=linux-x86_64/$lang/thunderbird-$version.tar.xz
+    printf '# dry run: archive extension (.tar.xz assumed) is confirmed from SHA512SUMS at install time\n'
+  fi
+  dir=$(archive_dir "$version" "$lang")
+  run curl -fsSL -o "$staging/SHA512SUMS" "$dir/SHA512SUMS"
+  run curl -fsSL -o "$staging/SHA512SUMS.asc" "$dir/SHA512SUMS.asc"
+  install_prereqs "$channel" "$relpath"
+  url=$(archive_url "$version" "$lang" "$relpath")
+  run curl -fL --proto '=https' -o "$staging/$relpath" "$url"
+  run tar -xf "$staging/$relpath" -C "$staging/unpacked"
+  [[ ! -e $target ]] || run_root mv -T -- "$target" "$target.previous"
+  run_root mv -T -- "$staging/unpacked/thunderbird" "$target"
+  run_root ln -sfn "$target/thunderbird" "$BIN_DIR/$channel"
+  run_root tee "$APPLICATIONS_DIR/$channel.desktop"
+}
+
 install_channel() {
   local channel=$1 version=$2 lang=$3 sums relpath url unpacked target status
   require_x86_64
@@ -610,6 +639,13 @@ install_channel() {
   valid_locale "$lang" || die "unsupported locale: $lang"
   if [[ $version != latest ]]; then
     valid_version "$channel" "$version" || die "invalid version '$version' for channel $channel"
+  fi
+
+  target=$THUNDERBIRD_INSTALL_DIR/$channel
+
+  if [[ $DRY_RUN == 1 ]]; then
+    plan_install "$channel" "$version" "$lang"
+    return 0
   fi
 
   STAGING_DIR=$(mktemp -d "${TMPDIR:-/tmp}/thunderbird-installer.XXXXXXXX") ||
@@ -623,7 +659,7 @@ install_channel() {
     resolve_latest "$channel" "$lang"
     version=$RESOLVED_VERSION
     relpath=$RESOLVED_RELPATH
-    [[ $DRY_RUN == 1 ]] || fetch_sums "$STAGING_DIR" "$version" "$lang"
+    fetch_sums "$STAGING_DIR" "$version" "$lang"
   else
     fetch_sums "$STAGING_DIR" "$version" "$lang"
     sums=$(cat "$STAGING_DIR/SHA512SUMS") || die "cannot read SHA512SUMS"
@@ -634,20 +670,7 @@ install_channel() {
   install_prereqs "$channel" "$relpath"
 
   url=$(archive_url "$version" "$lang" "$relpath")
-  target=$THUNDERBIRD_INSTALL_DIR/$channel
   unpacked=$STAGING_DIR/unpacked
-
-  if [[ $DRY_RUN == 1 ]]; then
-    run curl -fL --proto '=https' -o "$STAGING_DIR/$relpath" "$url"
-    run tar -xf "$STAGING_DIR/$relpath" -C "$unpacked"
-    [[ ! -e $target ]] || run_root mv -- "$target" "$target.previous"
-    run_root mv -- "$unpacked/thunderbird" "$target"
-    run_root ln -sfn "$target/thunderbird" "$BIN_DIR/$channel"
-    run_root tee "$APPLICATIONS_DIR/$channel.desktop"
-    cleanup_staging
-    trap - EXIT INT TERM HUP
-    return 0
-  fi
 
   status=$(http_status "$url") || die "cannot check $url"
   [[ $status == 200 ]] || die "download not available (HTTP ${status:-none}): $url"
