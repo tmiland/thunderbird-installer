@@ -212,11 +212,16 @@ fetch_key() {
   [[ -s $dest ]] || die "signing key file is empty: $dest"
 }
 
+gpg_home_cleanup() {
+  GNUPGHOME=$1 gpgconf --kill all >/dev/null 2>&1
+  rm -rf "$1"
+}
+
 key_records() {
   local keyfile=$1 home out
   home=$(mktemp -d) || die "cannot create temporary GnuPG home"
-  out=$(GNUPGHOME=$home "$GPG" --batch --with-colons --import-options show-only --import "$keyfile" 2>/dev/null)
-  rm -rf "$home"
+  out=$(GNUPGHOME=$home "$GPG" --batch --no-autostart --with-colons --import-options show-only --import "$keyfile" 2>/dev/null)
+  gpg_home_cleanup "$home"
   printf '%s\n' "$out"
 }
 
@@ -229,26 +234,31 @@ verify_key_pin() {
   need_gpg
   records=$(key_records "$keyfile")
   fpr=$(printf '%s\n' "$records" | awk -F: '$1 == "fpr" { print $10; exit }')
-  primaries=$(printf '%s\n' "$records" | grep -c '^pub:')
+  primaries=$(printf '%s\n' "$records" | grep -cE '^(pub|sec):')
   [[ -n $fpr ]] || die "key fingerprint check failed: no OpenPGP key found in $keyfile"
+  ! printf '%s\n' "$records" | grep -q '^sec:' ||
+    die "key fingerprint check failed: $keyfile contains a secret key"
   ((primaries == 1)) || die "key fingerprint check failed: $keyfile contains $primaries primary keys, expected exactly 1"
   [[ $fpr == "$VERIFY_KEY_FPR" ]] ||
     die "key fingerprint mismatch: expected $VERIFY_KEY_FPR, got $fpr"
 }
 
 verify_signature() {
-  local home=$1 keyfile=$2 sums=$3 asc=$4 status rc
+  local home=$1 keyfile=$2 sums=$3 asc=$4 status rc validsig
   need_gpg
   [[ -r $sums ]] || die "signature check failed: cannot read $sums"
   [[ -r $asc ]] || die "signature check failed: cannot read $asc"
   mkdir -p "$home" || die "signature check failed: cannot create GnuPG home $home"
   chmod 700 "$home"
-  GNUPGHOME=$home "$GPG" --batch --import "$keyfile" >/dev/null 2>&1 ||
+  GNUPGHOME=$home "$GPG" --batch --no-autostart --import "$keyfile" >/dev/null 2>&1 ||
     die "signature check failed: cannot import signing key $keyfile"
-  status=$(GNUPGHOME=$home "$GPG" --status-fd 1 --batch --verify "$asc" "$sums" 2>/dev/null)
+  status=$(GNUPGHOME=$home "$GPG" --status-fd 1 --batch --no-autostart --verify "$asc" "$sums" 2>/dev/null)
   rc=$?
-  [[ $rc -eq 0 && $status == *"[GNUPG:] VALIDSIG "* ]] ||
+  validsig=$(printf '%s\n' "$status" | awk '$1 == "[GNUPG:]" && $2 == "VALIDSIG" { print $NF; exit }')
+  [[ $rc -eq 0 && -n $validsig ]] ||
     die "signature verification failed for $sums"
+  [[ $validsig == "$VERIFY_KEY_FPR" ]] ||
+    die "signature verification failed for $sums: signed by $validsig, expected $VERIFY_KEY_FPR"
 }
 
 verify_checksum() {
@@ -279,10 +289,10 @@ verify_release() {
     verify_key_pin "$dir/mozilla-releases.asc"
     home=$(mktemp -d) || die "cannot create temporary GnuPG home"
     if ! (verify_signature "$home" "$dir/mozilla-releases.asc" "$dir/SHA512SUMS" "$dir/SHA512SUMS.asc"); then
-      rm -rf "$home"
+      gpg_home_cleanup "$home"
       exit 1
     fi
-    rm -rf "$home"
+    gpg_home_cleanup "$home"
   fi
   verify_checksum "$dir" "$dir/SHA512SUMS" "$relpath"
 }
