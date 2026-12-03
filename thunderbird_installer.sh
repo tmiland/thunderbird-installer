@@ -838,19 +838,157 @@ Options:
 EOF
 }
 
+ACTION=''
+CHANNEL=''
+REQUESTED_VERSION=''
+LANG_CODE=''
+BACKUP_DEST=''
+PICK_VERSION=0
+
+usage_error() {
+  printf 'Error: %s\n' "$*" >&2
+  usage >&2
+  exit 1
+}
+
+set_action() {
+  [[ -z $ACTION || $ACTION == "$1" ]] || usage_error "conflicting actions: $ACTION and $1"
+  ACTION=$1
+}
+
+set_channel() {
+  [[ -z $CHANNEL || $CHANNEL == "$1" ]] || usage_error "conflicting channels: $CHANNEL and $1"
+  CHANNEL=$1
+}
+
+parse_args() {
+  ACTION='' CHANNEL='' REQUESTED_VERSION='' LANG_CODE='' BACKUP_DEST='' PICK_VERSION=0
+  local arg value menu=0 lang_given=0 no_verify_given=0
+  (($# > 0)) || usage_error "no arguments given"
+  while (($# > 0)); do
+    arg=$1
+    value=
+    case $arg in
+      -h | --help) set_action help ;;
+      --version) set_action version ;;
+      --check) set_action check ;;
+      -u | --uninstall) set_action uninstall ;;
+      --dry-run) DRY_RUN=1 ;;
+      --no-verify)
+        NO_VERIFY=1
+        no_verify_given=1
+        ;;
+      --lang)
+        if (($# < 2)) || [[ $2 == -* ]]; then usage_error "$arg requires a locale code"; fi
+        valid_locale "$2" || die "unsupported locale: $2"
+        LANG_CODE=$2
+        lang_given=1
+        shift
+        ;;
+      -l | --thunderbird | -e | --esr | -b | --beta | -rl | --release)
+        if (($# > 1)) && [[ $2 != -* ]]; then
+          value=$2
+          [[ -n $value ]] || usage_error "empty version after $arg"
+          shift
+        fi
+        case $arg in
+          -l | --thunderbird) set_channel thunderbird ;;
+          -e | --esr) set_channel thunderbird-esr ;;
+          -b | --beta) set_channel thunderbird-beta ;;
+          *)
+            if [[ -n $value ]]; then
+              set_channel "$(infer_channel "$value")"
+            else
+              set_channel thunderbird
+              menu=1
+            fi
+            ;;
+        esac
+        [[ -z $value ]] || REQUESTED_VERSION=$value
+        ;;
+      -bp | --backup-profile)
+        set_action backup
+        if (($# > 1)) && [[ $2 != -* ]]; then
+          [[ -n $2 ]] || usage_error "empty destination after $arg"
+          BACKUP_DEST=$2
+          shift
+        fi
+        ;;
+      -*) usage_error "unknown option: $arg" ;;
+      *) usage_error "unexpected argument: $arg" ;;
+    esac
+    shift
+  done
+
+  if [[ -z $ACTION ]]; then
+    [[ -n $CHANNEL ]] || usage_error "no action given"
+    ACTION=install
+  fi
+
+  if [[ $ACTION != install ]]; then
+    ((lang_given == 0)) || usage_error "--lang requires an install"
+    ((no_verify_given == 0)) || usage_error "--no-verify requires an install"
+  fi
+
+  case $ACTION in
+    install)
+      if [[ -n $REQUESTED_VERSION ]]; then
+        valid_version "$CHANNEL" "$REQUESTED_VERSION" ||
+          die "invalid version '$REQUESTED_VERSION' for channel $CHANNEL"
+      elif ((menu == 1)); then
+        [[ -t 0 ]] || die "-rl without a version requires an interactive terminal"
+        PICK_VERSION=1
+      fi
+      ;;
+    uninstall)
+      [[ -n $CHANNEL ]] || usage_error "--uninstall requires a channel option (-l, -e, -b or -rl)"
+      [[ -z $REQUESTED_VERSION ]] || usage_error "--uninstall does not take a version"
+      ;;
+    *)
+      [[ -z $CHANNEL && -z $REQUESTED_VERSION ]] || usage_error "$ACTION cannot be combined with a channel option"
+      ;;
+  esac
+}
+
 main() {
-  case "${1:-}" in
-    -h | --help)
+  local version lang
+  parse_args "$@"
+  case $ACTION in
+    help)
       usage
       return 0
       ;;
-    --version)
+    version)
       printf '%s\n' "$VERSION"
       return 0
       ;;
-    *)
-      usage >&2
-      return 1
+    check)
+      declare -F check_upstream >/dev/null || die "check is not implemented yet"
+      check_upstream
+      ;;
+    uninstall)
+      uninstall_channel "$CHANNEL"
+      ;;
+    backup)
+      if [[ -n $BACKUP_DEST ]]; then
+        backup_profile "$BACKUP_DEST"
+      else
+        backup_profile
+      fi
+      ;;
+    install)
+      lang=$(choose_locale) || exit 1
+      version=$REQUESTED_VERSION
+      if [[ -z $version ]]; then
+        if ((PICK_VERSION == 1)); then
+          version=$(choose_version "$CHANNEL") || exit 1
+        else
+          [[ -n $VERSIONS_JSON ]] || load_versions
+          printf 'Latest %s version: %s\n' "$CHANNEL" "$(require_version "$CHANNEL")" >&2
+          version=latest
+        fi
+      fi
+      install_channel "$CHANNEL" "$version" "$lang"
       ;;
   esac
 }
