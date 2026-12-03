@@ -188,6 +188,105 @@ archive_url() {
   printf '%s/%s\n' "$(archive_dir "$1" "$2")" "${3##*/}"
 }
 
+GPG=${GPG:-gpg}
+VERIFY_KEY_FPR=${VERIFY_KEY_FPR:-14F26682D0916CDD81E37B6D61B7B526D98F0353}
+KEYSERVER_URL=${KEYSERVER_URL:-https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x}
+KEY_FILE=${KEY_FILE:-}
+NO_VERIFY=${NO_VERIFY:-0}
+
+need_gpg() {
+  command -v "$GPG" >/dev/null 2>&1 ||
+    die "'$GPG' is required to verify signatures but was not found; install gnupg or pass --no-verify"
+}
+
+fetch_key() {
+  local dest=$1
+  if [[ -n $KEY_FILE ]]; then
+    [[ -r $KEY_FILE ]] || die "cannot read key file $KEY_FILE"
+    cp "$KEY_FILE" "$dest" || die "cannot copy key file $KEY_FILE"
+  else
+    need_net
+    curl -fsSL -o "$dest" "$KEYSERVER_URL$VERIFY_KEY_FPR" ||
+      die "failed to fetch signing key $VERIFY_KEY_FPR from $KEYSERVER_URL"
+  fi
+  [[ -s $dest ]] || die "signing key file is empty: $dest"
+}
+
+key_records() {
+  local keyfile=$1 home out
+  home=$(mktemp -d) || die "cannot create temporary GnuPG home"
+  out=$(GNUPGHOME=$home "$GPG" --batch --with-colons --import-options show-only --import "$keyfile" 2>/dev/null)
+  rm -rf "$home"
+  printf '%s\n' "$out"
+}
+
+key_fingerprint() {
+  key_records "$1" | awk -F: '$1 == "fpr" { print $10; exit }'
+}
+
+verify_key_pin() {
+  local keyfile=$1 records fpr primaries
+  need_gpg
+  records=$(key_records "$keyfile")
+  fpr=$(printf '%s\n' "$records" | awk -F: '$1 == "fpr" { print $10; exit }')
+  primaries=$(printf '%s\n' "$records" | grep -c '^pub:')
+  [[ -n $fpr ]] || die "key fingerprint check failed: no OpenPGP key found in $keyfile"
+  ((primaries == 1)) || die "key fingerprint check failed: $keyfile contains $primaries primary keys, expected exactly 1"
+  [[ $fpr == "$VERIFY_KEY_FPR" ]] ||
+    die "key fingerprint mismatch: expected $VERIFY_KEY_FPR, got $fpr"
+}
+
+verify_signature() {
+  local home=$1 keyfile=$2 sums=$3 asc=$4 status rc
+  need_gpg
+  [[ -r $sums ]] || die "signature check failed: cannot read $sums"
+  [[ -r $asc ]] || die "signature check failed: cannot read $asc"
+  mkdir -p "$home" || die "signature check failed: cannot create GnuPG home $home"
+  chmod 700 "$home"
+  GNUPGHOME=$home "$GPG" --batch --import "$keyfile" >/dev/null 2>&1 ||
+    die "signature check failed: cannot import signing key $keyfile"
+  status=$(GNUPGHOME=$home "$GPG" --status-fd 1 --batch --verify "$asc" "$sums" 2>/dev/null)
+  rc=$?
+  [[ $rc -eq 0 && $status == *"[GNUPG:] VALIDSIG "* ]] ||
+    die "signature verification failed for $sums"
+}
+
+verify_checksum() {
+  local dir=$1 sums=$2 relpath=$3 line
+  line=$(REL=$relpath awk '{ f = $0; sub(/^[^[:space:]]+[[:space:]]+\*?/, "", f); if (f == ENVIRON["REL"]) { print; exit } }' "$sums")
+  [[ -n $line ]] || die "checksum check failed: $relpath is not listed in $sums"
+  (cd "$dir" && printf '%s\n' "$line" | sha512sum -c - >/dev/null 2>&1) ||
+    die "checksum mismatch for $relpath"
+}
+
+fetch_sums() {
+  local dest=$1 version=$2 lang=$3 name
+  need_net
+  mkdir -p "$dest" || die "cannot create $dest"
+  for name in SHA512SUMS SHA512SUMS.asc; do
+    curl -fsSL -o "$dest/$name" "$(archive_dir "$version" "$lang")/$name" ||
+      die "failed to download $name for version $version"
+  done
+}
+
+verify_release() {
+  local dir=$1 relpath=$2 home
+  if [[ $NO_VERIFY == 1 ]]; then
+    warn "NO_VERIFY=1: skipping signature verification; only the checksum from the unauthenticated SHA512SUMS is checked"
+  else
+    need_gpg
+    fetch_key "$dir/mozilla-releases.asc"
+    verify_key_pin "$dir/mozilla-releases.asc"
+    home=$(mktemp -d) || die "cannot create temporary GnuPG home"
+    if ! (verify_signature "$home" "$dir/mozilla-releases.asc" "$dir/SHA512SUMS" "$dir/SHA512SUMS.asc"); then
+      rm -rf "$home"
+      exit 1
+    fi
+    rm -rf "$home"
+  fi
+  verify_checksum "$dir" "$dir/SHA512SUMS" "$relpath"
+}
+
 LANG_TABLE=(
   "English (US)               lang=en-US"
   "Albanian                   lang=sq"
