@@ -631,5 +631,68 @@ SUDO=("${OLD7_SUDO[@]+"${OLD7_SUDO[@]}"}")
 rm -rf "$T7"
 unset T7 OLD7 OLD7_SUDO
 
+T8=$(mktemp -d)
+OLD8_HOME=$HOME
+mkdir -p "$T8/home/.thunderbird/abc.default" "$T8/absprofile"
+echo 'user_pref("a", 1);' >"$T8/home/.thunderbird/abc.default/prefs.js"
+echo x >"$T8/absprofile/prefs.js"
+printf '[Profile0]\nName=default\nIsRelative=1\nPath=abc.default\nDefault=1\n' >"$T8/home/.thunderbird/profiles.ini"
+printf '[Install123]\nDefault=abc.default\nLocked=1\n' >"$T8/home/.thunderbird/installs.ini"
+printf '[General]\nVersion=2\n\n[Profile0]\nName=rel\nIsRelative=1\nPath=abc.default\n\n[Profile1]\nName=abs\nIsRelative=0\nPath=%s\n' "$T8/absprofile" >"$T8/abs.ini"
+cp "$T8/abs.ini" "$T8/two.ini"
+
+{
+  date() { echo 2026-12-03_1200; }
+  assert_eq "abc.default-2026-12-03_1200.tar.gz" "$(backup_name /x/y/abc.default)" "backup_name format"
+  unset -f date
+}
+assert_contains "$(backup_name /x/abc.default)" "abc.default-" "backup_name uses real date"
+
+PROFILE_PATH=''; PROFILE_ID=''
+read_profile "$T8/home/.thunderbird/profiles.ini" </dev/null
+assert_eq "$T8/home/.thunderbird/abc.default" "$PROFILE_PATH" "single relative profile resolved without prompt"
+assert_eq "abc.default" "$PROFILE_ID" "single profile id"
+PROFILE_PATH=''; PROFILE_ID=''
+read_profile "$T8/abs.ini" < <(printf '1\n') 2>/dev/null
+assert_eq "$T8/absprofile" "$PROFILE_PATH" "absolute profile path preserved"
+assert_eq "absprofile" "$PROFILE_ID" "absolute profile id set"
+PROFILE_PATH=''
+read_profile "$T8/abs.ini" < <(printf '0\n') 2>/dev/null
+assert_eq "$T8/abc.default" "$PROFILE_PATH" "relative profile resolves against ini dir"
+assert_eq "1" "$(printf '9\n' | read_profile "$T8/two.ini" 2>/dev/null; echo $?)" "invalid profile selection fails"
+assert_eq "1" "$(printf 'x\n' | read_profile "$T8/two.ini" 2>/dev/null; echo $?)" "non-numeric selection fails"
+assert_eq "1" "$(read_profile "$T8/two.ini" 2>/dev/null </dev/null; echo $?)" "empty selection fails"
+assert_eq "1" "$(read_profile "$T8/missing.ini" 2>/dev/null; echo $?)" "missing ini fails"
+
+HOME=$T8/home
+OUT=$(DRY_RUN=1 backup_profile "$T8/dest" 2>&1); assert_eq "0" "$?" "dry-run backup exits 0"
+assert_contains "$OUT" "tar" "dry-run prints the planned tar"
+assert_fails "dry-run creates no destination" test -e "$T8/dest"
+assert_fails "dry-run copies nothing into the profile" test -e "$T8/home/.thunderbird/abc.default/installs.ini"
+
+backup_profile "$T8/dest" >/dev/null 2>&1; assert_eq "0" "$?" "backup_profile exits 0"
+archive=$(ls "$T8/dest"/abc.default-*.tar.gz)
+assert_eq "yes" "$(tar -tzf "$archive" | grep -qx 'abc.default/prefs.js' && echo yes)" "archive member is relative"
+assert_eq "" "$(tar -tzf "$archive" | grep -F "$T8" || true)" "archive holds no absolute paths"
+assert_eq "yes" "$(tar -tzf "$archive" | grep -qx 'abc.default/installs.ini' && echo yes)" "archive holds installs.ini"
+assert_eq "yes" "$(tar -tzf "$archive" | grep -qx 'abc.default/profiles.ini' && echo yes)" "archive holds profiles.ini"
+assert_eq "yes" "$(test -f "$PROFILE_PATH/installs.ini" && echo yes)" "installs.ini kept under its real name"
+assert_fails "no .bak copies" test -e "$PROFILE_PATH/installs.ini.bak"
+assert_eq "$(basename "$PROFILE_PATH")" "$(backup_name "$PROFILE_PATH" | sed 's/-[0-9].*//')" "backup name uses profile id"
+assert_eq "1" "$(ls -A "$T8/dest" | wc -l | tr -d ' ')" "no temp files left behind"
+
+HOME=$T8/nohome
+assert_fails "missing profiles.ini fails" backup_profile "$T8/dest2"
+HOME=$T8/home
+{
+  tar() { return 2; }
+  assert_fails "tar failure is fatal" backup_profile "$T8/dest3"
+  unset -f tar
+}
+assert_eq "0" "$(ls -A "$T8/dest3" 2>/dev/null | wc -l | tr -d ' ')" "failed tar leaves no archive or temp file"
+HOME=$OLD8_HOME
+rm -rf "$T8"
+unset T8 OLD8_HOME archive
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]
