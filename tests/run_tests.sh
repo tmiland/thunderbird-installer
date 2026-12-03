@@ -262,6 +262,14 @@ assert_not_contains "$FS_URLS" "linux-x86_64" "fetch_sums URLs have no platform/
 out=$(NO_NETWORK=0 bash -c 'source "$1"; http_status() { printf 404; }; curl() { printf "curl called\n"; }; fetch_sums "$2" 31.3.0esr en-US' _ "$ROOT/thunderbird_installer.sh" "$WORK/dl6" 2>&1); assert_eq "1" "$?" "fetch_sums dies when SHA512SUMS is unavailable"
 assert_contains "$out" "no verification metadata for 31.3.0esr" "unavailable sums names the version"
 assert_not_contains "$out" "curl called" "unavailable sums downloads nothing"
+for st in 503 000 429; do
+  out=$(NO_NETWORK=0 SUMS_ST=$st bash -c 'source "$1"; http_status() { printf "%s" "$SUMS_ST"; }; curl() { printf "curl called\n"; }; fetch_sums "$2" 161.0 en-US' _ "$ROOT/thunderbird_installer.sh" "$WORK/dl6" 2>&1); assert_eq "1" "$?" "fetch_sums dies on sums HTTP $st"
+  assert_contains "$out" "cannot fetch SHA512SUMS for 161.0: HTTP $st; try again" "fetch_sums HTTP $st error names the status"
+  assert_not_contains "$out" "no verification metadata" "fetch_sums HTTP $st is not missing metadata"
+  assert_not_contains "$out" "curl called" "fetch_sums HTTP $st downloads nothing"
+done
+out=$(NO_NETWORK=0 bash -c 'source "$1"; http_status() { :; }; sums_available 161.0' _ "$ROOT/thunderbird_installer.sh" 2>&1); assert_eq "1" "$?" "sums_available dies on empty status"
+assert_contains "$out" "HTTP none; try again" "empty sums status is reported as retryable"
 out=$(NO_NETWORK=0 bash -c 'source "$1"; http_status() { printf 200; }; curl() { return 22; }; fetch_sums "$2" 161.0 en-US' _ "$ROOT/thunderbird_installer.sh" "$WORK/dl7" 2>&1); assert_eq "1" "$?" "fetch_sums dies when the download fails"
 assert_contains "$out" "failed to download SHA512SUMS for version 161.0" "download failure names the file and version"
 SA_URL=$(NO_NETWORK=0 bash -c 'source "$1"; http_status() { printf "%s" "$1" >&2; printf 200; }; sums_available 153.8.0esr' _ "$ROOT/thunderbird_installer.sh" 2>&1)
@@ -572,6 +580,21 @@ assert_not_contains "$(cat "$T/ic/log")" "verify_release" "latest no-sums does n
 ic_env
 OUT=$(ICTRACEVERIFY=1 ICREALSUMS=1 ic_call thunderbird 161.0 en-US 2>&1); assert_eq "0" "$?" "sums present + --no-verify still installs"
 assert_contains "$(cat "$T/ic/log")" "verify_release $TB_ARCH" "sums present + --no-verify still calls verify_release (checksum enforced)"
+# only 404 means "no sums": any other SHA512SUMS status aborts, even under --no-verify
+for st in 503 000 429; do
+  for ver in 161.0 latest; do
+    for nv in 1 0; do
+      ic_env
+      OUT=$(ICNV=$nv ICTRACEVERIFY=1 ICREALSUMS=1 ICSUMSSTATUS=$st ic_call thunderbird "$ver" en-US 2>&1); assert_eq "1" "$?" "sums HTTP $st aborts ($ver, NO_VERIFY=$nv)"
+      assert_contains "$OUT" "cannot fetch SHA512SUMS for 161.0: HTTP $st; try again" "sums HTTP $st error names the status ($ver, NO_VERIFY=$nv)"
+      assert_not_contains "$OUT" "no verification metadata" "sums HTTP $st is not treated as missing metadata ($ver, NO_VERIFY=$nv)"
+      assert_not_contains "$OUT" "WITHOUT any signature" "sums HTTP $st never skips verification ($ver, NO_VERIFY=$nv)"
+      assert_not_contains "$(cat "$T/ic/log")" "curl -fL" "sums HTTP $st downloads no archive ($ver, NO_VERIFY=$nv)"
+      assert_eq "0" "$(find "$T/ic/inst" "$T/ic/bin" "$T/ic/apps" -mindepth 1 | wc -l | tr -d ' ')" "sums HTTP $st installs nothing ($ver, NO_VERIFY=$nv)"
+      assert_eq "0" "$(find "$T/ic/tmp" -mindepth 1 | wc -l | tr -d ' ')" "sums HTTP $st leaves no staging ($ver, NO_VERIFY=$nv)"
+    done
+  done
+done
 
 # signature verification ON end to end (test key pinned via VERIFY_KEY_FPR)
 ICKEYHOME=$(mktemp -d); chmod 700 "$ICKEYHOME"

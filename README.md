@@ -155,10 +155,14 @@ enforces the checksum, but that checksum then comes from an unauthenticated
 file. The common reason to use it is that the signing key cannot be fetched
 from the keyserver.
 
-Some old releases (for example 31.3.0esr) publish no `SHA512SUMS` at all. Those
-abort with "no verification metadata for <version>". `--no-verify` also allows
-installing such a release: the script then tries `.tar.xz` and then `.tar.bz2`,
-and **no checksum exists at all**, so nothing about the download is verified.
+Only an HTTP 404 for `SHA512SUMS` counts as "this release has no `SHA512SUMS`".
+Such a release aborts with "no verification metadata for <version>".
+`--no-verify` also permits installing a release with no `SHA512SUMS`: the script
+then tries `.tar.xz` and then `.tar.bz2`, and **no checksum exists at all**, so
+nothing about the download is verified. Any other answer (a server error, rate
+limiting, or no connection at all) aborts with "cannot fetch SHA512SUMS for
+<version>: HTTP <status>; try again", with or without `--no-verify`, so a
+temporary failure never skips verification.
 
 After a successful install the script prints the version, locale and directory
 that were actually installed, for example
@@ -250,8 +254,8 @@ bash tests/run_tests.sh
 ```
 
 The suite runs with `NO_NETWORK=1` against local fixtures. CI
-runs `bash -n`, `shellcheck -S warning` and the suite on every push and pull
-request.
+runs `bash -n`, `shellcheck -S warning` and the suite on every push to `main`
+that changes the script, the tests or the workflows, and on every pull request.
 
 ## Donations
 <a href="https://coindrop.to/tmiland" target="_blank"><img src="https://coindrop.to/embed-button.png" style="border-radius: 10px; height: 57px !important;width: 229px !important;" alt="Coindrop.to me"></img></a>

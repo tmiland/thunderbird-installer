@@ -284,7 +284,13 @@ verify_checksum() {
 }
 
 sums_available() {
-  [[ $(http_status "$(release_dir "$1")/SHA512SUMS") == 200 ]]
+  local status
+  status=$(http_status "$(release_dir "$1")/SHA512SUMS")
+  case $status in
+    200) return 0 ;;
+    404) return 1 ;;
+    *) die "cannot fetch SHA512SUMS for $1: HTTP ${status:-none}; try again" ;;
+  esac
 }
 
 fetch_sums() {
