@@ -25,8 +25,10 @@ install, launcher and desktop entry are restored.
 - Debian-family distributions (Debian, Ubuntu, Linux Mint, Pop!_OS, Devuan,
   PureOS) on **x86_64** only. Mozilla publishes no Linux arm64 or i686 builds
   of Thunderbird, so the script refuses to run on any other architecture.
-- The automatic prerequisite installation uses `apt-get`; on other
-  distributions the script stops with an error instead of guessing.
+- The automatic prerequisite installation uses `apt-get`. On other
+  distributions the script installs nothing itself: it checks that the tools
+  it needs (`gpg`, and `xz` or `bzip2` for the archive) are present and stops
+  with an error naming any that are missing.
 
 ## Prerequisites
 
@@ -49,7 +51,7 @@ The script installs the following with `apt-get` if they are missing:
 Download the script and run it as a file:
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/tmiland/thunderbird-installer/main/thunderbird_installer.sh \
+curl -sSL https://tmiland.github.io/thunderbird-installer/thunderbird_installer.sh \
      -o thunderbird_installer.sh && \
      chmod +x thunderbird_installer.sh && \
      ./thunderbird_installer.sh -h
@@ -102,7 +104,9 @@ Options can be given in any order. Behaviour of each one:
 - `-rl <version>` installs a specific version and works out the channel from
   the version string (`...esr` is ESR, `...bN` is beta, anything else is
   stable). `-rl` without a version lists the available versions and asks you to
-  pick one; this needs an interactive terminal.
+  pick one; this needs an interactive terminal. On its own it lists stable
+  versions; with `-e` or `-b` (`-e -rl`, `-rl -b`) it lists ESR or beta
+  versions.
 - `-u` removes an installed channel and **requires a channel option**:
   `-u -l`, `-u -e` or `-u -b`. It does not accept `-rl` or a version.
 - `-bp [dest]` backs up your Thunderbird profile. `dest` defaults to
@@ -112,8 +116,11 @@ Options can be given in any order. Behaviour of each one:
   and anything else installs `en-US`. Only valid with an install.
 - `--dry-run` prints the commands that would run and changes nothing. It reads
   Mozilla's version metadata but downloads no archives, and it assumes the
-  `.tar.xz` format (the real archive name is confirmed from `SHA512SUMS` at
-  install time). It also works with `-u` and `-bp`.
+  `.tar.xz` format (at install time the real archive name comes from Mozilla's
+  latest-release redirect, or from `SHA512SUMS` for a specific version). The
+  version it prints for a latest install is the metadata value; the installed
+  version is the one the redirect resolves to. It also works with `-u` and
+  `-bp`.
 - `--no-verify` skips the signature check (see below). Only valid with an
   install.
 - `--check` is a read-only canary for Mozilla's side of things: it checks the
@@ -122,7 +129,8 @@ Options can be given in any order. Behaviour of each one:
   published, and that the signing key can be fetched and matches the pinned
   fingerprint, for each channel. It does not download archives or verify a
   signature. It needs network access but no root, installs nothing, and exits
-  non-zero if anything is wrong. A GitHub workflow runs it weekly.
+  non-zero if anything is wrong. It does not install prerequisites: `gpg` must
+  already be installed for the key pin check. A GitHub workflow runs it weekly.
 - `-h` and `--version` work offline and exit immediately.
 
 ## Verification
@@ -136,14 +144,25 @@ Every install downloads `SHA512SUMS` and its detached signature
    contain exactly one primary key and no secret key;
 2. verifies the `SHA512SUMS.asc` signature on `SHA512SUMS` with that key, using
    a throw-away GnuPG home so your own keyring is never touched;
-3. looks up the archive name in the signed `SHA512SUMS` (this is how `.tar.xz`
-   or `.tar.bz2` is chosen) and checks the downloaded archive against its
-   SHA-512 checksum.
+3. checks the downloaded archive against its SHA-512 checksum in the signed
+   `SHA512SUMS`. For a latest install the archive name (`.tar.xz` or
+   `.tar.bz2`) comes from Mozilla's latest-release redirect; for a specific
+   version it is looked up in `SHA512SUMS`.
 
-The checksum check **always runs**. Only `--no-verify` changes anything: it
+When `SHA512SUMS` exists, the checksum check **always runs**. `--no-verify`
 skips steps 1 and 2 (key pin and signature), prints a warning, and still
 enforces the checksum, but that checksum then comes from an unauthenticated
-file. Use it only if you cannot get `gpg` or the key.
+file. The common reason to use it is that the signing key cannot be fetched
+from the keyserver.
+
+Some old releases (for example 31.3.0esr) publish no `SHA512SUMS` at all. Those
+abort with "no verification metadata for <version>". `--no-verify` also allows
+installing such a release: the script then tries `.tar.xz` and then `.tar.bz2`,
+and **no checksum exists at all**, so nothing about the download is verified.
+
+After a successful install the script prints the version, locale and directory
+that were actually installed, for example
+`Installed Thunderbird 153.8.0esr (nb-NO) to /opt/thunderbird-esr`.
 
 If any check fails, nothing is installed.
 
@@ -158,8 +177,9 @@ If any check fails, nothing is installed.
 ```
 
 Old and new releases both work. Current releases are published as `.tar.xz`;
-older ones (before Thunderbird 135) are `.tar.bz2`. The script takes the archive
-name from the signed `SHA512SUMS` of that release, installs `bzip2` or
+older ones (before Thunderbird 135) are `.tar.bz2`. For a specific version the
+script takes the archive name from the signed `SHA512SUMS` of that release (for
+the latest release it comes from Mozilla's redirect), installs `bzip2` or
 `xz-utils` as needed, and fails with a clear error if the release has no
 Linux x86_64 build in the requested locale.
 
@@ -204,6 +224,24 @@ NO_NETWORK=1 ./thunderbird_installer.sh --version
 
 With `NO_NETWORK=1` set, anything that needs the network stops with an error
 instead of trying.
+
+## Test/advanced overrides
+
+These environment variables exist for the test suite and advanced debugging.
+They are not supported user features and may change:
+
+- `THUNDERBIRD_INSTALL_DIR`, `BIN_DIR`, `APPLICATIONS_DIR`: install, launcher
+  and desktop-entry locations (defaults `/opt`, `/usr/local/bin`,
+  `/usr/local/share/applications`)
+- `VERSIONS_FILE`, `RELEASES_FILE`: read Mozilla's version metadata from local
+  files instead of the network
+- `KEY_FILE`, `VERIFY_KEY_FPR`: use a local signing key and a different pinned
+  fingerprint
+- `OS_RELEASE_FILE`: read the distribution from another file than
+  `/etc/os-release`
+- `ARCH`: pretend to be another architecture; only honoured when `TBI_TEST=1`,
+  and the real `uname -m` is always checked otherwise
+- `DRY_RUN=1`: same as `--dry-run`
 
 ## Tests
 

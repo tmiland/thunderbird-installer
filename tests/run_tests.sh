@@ -3,6 +3,7 @@ set -uo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 export NO_NETWORK=1
+export TBI_TEST=1
 
 PASS=0
 FAIL=0
@@ -111,6 +112,12 @@ assert_fails "locale rejects junk" valid_locale ../x
 assert_fails "locale index above range" locale_by_index 55
 assert_eq "tr" "$(locale_by_index 50)" "locale index 50"
 assert_eq "cy" "$(locale_by_index 54)" "locale index 54 (last)"
+assert_eq "ca" "$(locale_by_index 010)" "locale index 010 is the 10th code, not octal"
+assert_eq "br" "$(locale_by_index 08)" "locale index 08 is the 8th code"
+assert_eq "bg" "$(locale_by_index 09)" "locale index 09 is the 9th code"
+assert_fails "locale index 00 out of range" locale_by_index 00
+assert_eq "115.16.0esr" "$(version_by_index thunderbird-esr 03)" "version index 03 is the 3rd"
+assert_eq "45.8.0" "$(version_by_index thunderbird 004)" "version index 004 is the 4th"
 assert_fails "infer rejects empty" infer_channel ""
 assert_fails "infer rejects latest-nightly" infer_channel latest-nightly
 assert_fails "infer rejects 1.0b" infer_channel 1.0b
@@ -165,6 +172,11 @@ ARCH=x86_64 require_x86_64; assert_eq "0" "$?" "x86_64 accepted"
 ARCH=aarch64 assert_fails "aarch64 refused" require_x86_64
 ARCH=i686 assert_fails "i686 refused" require_x86_64
 assert_contains "$(ARCH=aarch64 bash -c 'source "$1"; require_x86_64' _ "$ROOT/thunderbird_installer.sh" 2>&1)" "x86_64" "arch refusal names x86_64"
+assert_fails "ARCH=x86_64 cannot bypass a real aarch64 machine without TBI_TEST" env TBI_TEST=0 ARCH=x86_64 bash -c 'source "$1"; uname() { printf "aarch64\n"; }; require_x86_64' _ "$ROOT/thunderbird_installer.sh"
+assert_fails "ARCH=x86_64 ignored when TBI_TEST is unset" env -u TBI_TEST ARCH=x86_64 bash -c 'source "$1"; uname() { printf "aarch64\n"; }; require_x86_64' _ "$ROOT/thunderbird_installer.sh"
+assert_ok "ARCH override honoured under TBI_TEST=1" env TBI_TEST=1 ARCH=x86_64 bash -c 'source "$1"; uname() { printf "aarch64\n"; }; require_x86_64' _ "$ROOT/thunderbird_installer.sh"
+assert_fails "real aarch64 refused without any override" env -u ARCH TBI_TEST=0 bash -c 'source "$1"; uname() { printf "aarch64\n"; }; require_x86_64' _ "$ROOT/thunderbird_installer.sh"
+assert_ok "real x86_64 accepted without any override" env -u ARCH TBI_TEST=0 bash -c 'source "$1"; uname() { printf "x86_64\n"; }; require_x86_64' _ "$ROOT/thunderbird_installer.sh"
 
 AGENTS_BEFORE=$(pgrep -a gpg-agent | sort)
 TMP=$(mktemp -d)
@@ -241,12 +253,19 @@ assert_contains "$(NO_NETWORK=0 bash -c 'source "$1"; curl() { return 22; }; fet
 assert_fails "fetch_sums offline dies" fetch_sums "$WORK/dl3" 161.0 en-US
 mkdir -p "$WORK/mirror/161.0"
 cp "$TMP/SHA512SUMS" "$TMP/SHA512SUMS.asc" "$WORK/mirror/161.0/"
-NO_NETWORK=0 DOWNLOAD_BASE_URL="file://$WORK/mirror" bash -c 'source "$1"; fetch_sums "$2" 161.0 en-US' _ "$ROOT/thunderbird_installer.sh" "$WORK/dl4" >/dev/null 2>&1
+NO_NETWORK=0 DOWNLOAD_BASE_URL="file://$WORK/mirror" bash -c 'source "$1"; http_status() { printf 200; }; fetch_sums "$2" 161.0 en-US' _ "$ROOT/thunderbird_installer.sh" "$WORK/dl4" >/dev/null 2>&1
 assert_ok "fetch_sums downloads both files" test -s "$WORK/dl4/SHA512SUMS" -a -s "$WORK/dl4/SHA512SUMS.asc"
-FS_URLS=$(NO_NETWORK=0 bash -c 'source "$1"; curl() { local o="" p="" a; for a in "$@"; do [[ $p == -o ]] && o=$a; [[ $a == http* ]] && printf "%s\n" "$a"; p=$a; done; : >"$o"; }; fetch_sums "$2" 161.0 en-US' _ "$ROOT/thunderbird_installer.sh" "$WORK/dl5")
+FS_URLS=$(NO_NETWORK=0 bash -c 'source "$1"; http_status() { printf "%s\n" "$1" >&2; printf 200; }; curl() { local o="" p="" a; for a in "$@"; do [[ $p == -o ]] && o=$a; [[ $a == http* ]] && printf "%s\n" "$a"; p=$a; done; : >"$o"; }; fetch_sums "$2" 161.0 en-US' _ "$ROOT/thunderbird_installer.sh" "$WORK/dl5")
 assert_contains "$FS_URLS" "https://download-installer.cdn.mozilla.net/pub/thunderbird/releases/161.0/SHA512SUMS" "fetch_sums requests the release-root SHA512SUMS"
 assert_contains "$FS_URLS" "https://download-installer.cdn.mozilla.net/pub/thunderbird/releases/161.0/SHA512SUMS.asc" "fetch_sums requests the release-root SHA512SUMS.asc"
 assert_not_contains "$FS_URLS" "linux-x86_64" "fetch_sums URLs have no platform/locale directory"
+out=$(NO_NETWORK=0 bash -c 'source "$1"; http_status() { printf 404; }; curl() { printf "curl called\n"; }; fetch_sums "$2" 31.3.0esr en-US' _ "$ROOT/thunderbird_installer.sh" "$WORK/dl6" 2>&1); assert_eq "1" "$?" "fetch_sums dies when SHA512SUMS is unavailable"
+assert_contains "$out" "no verification metadata for 31.3.0esr" "unavailable sums names the version"
+assert_not_contains "$out" "curl called" "unavailable sums downloads nothing"
+out=$(NO_NETWORK=0 bash -c 'source "$1"; http_status() { printf 200; }; curl() { return 22; }; fetch_sums "$2" 161.0 en-US' _ "$ROOT/thunderbird_installer.sh" "$WORK/dl7" 2>&1); assert_eq "1" "$?" "fetch_sums dies when the download fails"
+assert_contains "$out" "failed to download SHA512SUMS for version 161.0" "download failure names the file and version"
+SA_URL=$(NO_NETWORK=0 bash -c 'source "$1"; http_status() { printf "%s" "$1" >&2; printf 200; }; sums_available 153.8.0esr' _ "$ROOT/thunderbird_installer.sh" 2>&1)
+assert_eq "https://download-installer.cdn.mozilla.net/pub/thunderbird/releases/153.8.0esr/SHA512SUMS" "$SA_URL" "sums_available HEADs the release-root SHA512SUMS"
 
 BHOME=$(mktemp -d); chmod 700 "$BHOME"
 GNUPGHOME=$BHOME gpg --batch --pinentry-mode loopback --passphrase '' --quick-gen-key 'Attacker <evil@example.invalid>' ed25519 sign 0 >/dev/null 2>&1
@@ -405,7 +424,15 @@ for d in fedora arch; do
 done
 assert_eq "" "$(OS_RELEASE_FILE="$T/does-not-exist" distro_group)" "distro_group: missing file is unsupported"
 
-assert_fails "install_prereqs dies on unsupported distro" env OS_RELEASE_FILE="$T/os-fedora" bash -c 'source "$1"; install_prereqs thunderbird linux-x86_64/en-US/thunderbird-161.0.tar.xz' _ "$ROOT/thunderbird_installer.sh"
+assert_fails "install_prereqs dies on unsupported distro with missing tools" env OS_RELEASE_FILE="$T/os-fedora" bash -c 'source "$1"; have_cmd() { return 1; }; install_prereqs thunderbird linux-x86_64/en-US/thunderbird-161.0.tar.xz' _ "$ROOT/thunderbird_installer.sh"
+out=$(OS_RELEASE_FILE="$T/os-fedora" bash -c 'source "$1"; have_cmd() { [[ $1 != xz ]]; }; install_prereqs thunderbird linux-x86_64/en-US/thunderbird-161.0.tar.xz' _ "$ROOT/thunderbird_installer.sh" 2>&1); assert_eq "1" "$?" "non-Debian: missing xz aborts"
+assert_contains "$out" "missing prerequisites: xz" "non-Debian error names the missing tool"
+out=$(OS_RELEASE_FILE="$T/os-fedora" bash -c 'source "$1"; SUDO=(false); have_cmd() { return 0; }; pkg_installed() { return 1; }; install_prereqs thunderbird linux-x86_64/en-US/thunderbird-161.0.tar.xz' _ "$ROOT/thunderbird_installer.sh" 2>&1); assert_eq "0" "$?" "non-Debian: nothing missing proceeds"
+assert_eq "" "$out" "non-Debian with nothing missing prints nothing and runs no apt"
+out=$(OS_RELEASE_FILE="$T/os-arch" bash -c 'source "$1"; NO_VERIFY=1; have_cmd() { [[ $1 != gpg ]]; }; install_prereqs thunderbird linux-x86_64/en-US/thunderbird-128.0esr.tar.bz2' _ "$ROOT/thunderbird_installer.sh" 2>&1); assert_eq "0" "$?" "non-Debian: gpg not needed under NO_VERIFY"
+out=$(OS_RELEASE_FILE="$T/os-fedora" bash -c 'source "$1"; have_cmd() { [[ $1 != bzip2 ]]; }; install_prereqs thunderbird linux-x86_64/en-US/thunderbird-128.0esr.tar.bz2' _ "$ROOT/thunderbird_installer.sh" 2>&1); assert_eq "1" "$?" "non-Debian: missing bzip2 aborts for .bz2"
+out=$(OS_RELEASE_FILE="$T/os-fedora" DRY_RUN=1 bash -c 'source "$1"; have_cmd() { return 1; }; install_prereqs thunderbird linux-x86_64/en-US/thunderbird-161.0.tar.xz' _ "$ROOT/thunderbird_installer.sh" 2>&1); assert_eq "0" "$?" "non-Debian dry run does not die on missing tools"
+assert_contains "$out" "missing prerequisites" "non-Debian dry run warns about missing tools"
 out=$(OS_RELEASE_FILE="$T/os-debian" DRY_RUN=1 SUDO=(sudo) bash -c 'source "$1"; SUDO=(sudo); pkg_installed() { return 1; }; install_prereqs thunderbird linux-x86_64/en-US/thunderbird-128.0esr.tar.bz2' _ "$ROOT/thunderbird_installer.sh")
 assert_eq "+ sudo apt-get install -y menu debianutils gnupg bzip2" "$out" "install_prereqs plans apt incl. bzip2 and no xz-utils for .bz2"
 out=$(OS_RELEASE_FILE="$T/os-debian" DRY_RUN=1 bash -c 'source "$1"; SUDO=(sudo); pkg_installed() { return 1; }; install_prereqs thunderbird linux-x86_64/en-US/thunderbird-161.0.tar.xz' _ "$ROOT/thunderbird_installer.sh")
@@ -440,7 +467,7 @@ ic_call() {
   # runs install_channel in a subshell with all externals stubbed; $ICSRC is the archive served for the download
   (
     export TMPDIR="$T/ic/tmp" THUNDERBIRD_INSTALL_DIR="$T/ic/inst" BIN_DIR="$T/ic/bin" APPLICATIONS_DIR="$T/ic/apps"
-    export NO_NETWORK=${ICNET:-0} NO_VERIFY=1 SCRIPT_DIR="$ROOT"
+    export NO_NETWORK=${ICNET:-0} NO_VERIFY=${ICNV:-1} SCRIPT_DIR="$ROOT" ARCH=${ARCH:-x86_64}
     SUDO=(sudo_stub)
     sudo_stub() {
       printf 'sudo %s\n' "$*" >>"$T/ic/log"
@@ -456,10 +483,27 @@ ic_call() {
       for a in "$@"; do [[ $prev == -o ]] && out=$a; prev=$a; done
       printf 'curl %s\n' "$*" >>"$T/ic/log"
       [[ -n $out ]] || return 22
-      cp "${ICSRC:-$T/mirror/$TB_ARCH}" "$out"
+      case $out in
+        */SHA512SUMS) cp "${ICSUMS:-$T/mirror/SHA512SUMS}" "$out" ;;
+        */SHA512SUMS.asc) cp "${ICASC:-/dev/null}" "$out" ;;
+        *) cp "${ICSRC:-$T/mirror/$TB_ARCH}" "$out" ;;
+      esac
     }
-    http_status() { printf 'http_status %s\n' "$1" >>"$T/ic/log"; printf '%s' "${ICSTATUS:-200}"; }
-    fetch_sums() { printf 'fetch_sums %s %s\n' "$2" "$3" >>"$T/ic/log"; cp "${ICSUMS:-$T/mirror/SHA512SUMS}" "$1/SHA512SUMS"; : >"$1/SHA512SUMS.asc"; }
+    http_status() {
+      printf 'http_status %s\n' "$1" >>"$T/ic/log"
+      case $1 in
+        */SHA512SUMS) printf '%s' "${ICSUMSSTATUS:-200}" ;;
+        *.tar.xz) printf '%s' "${ICXZ:-${ICSTATUS:-200}}" ;;
+        *.tar.bz2) printf '%s' "${ICBZ2:-${ICSTATUS:-200}}" ;;
+        *) printf '%s' "${ICSTATUS:-200}" ;;
+      esac
+    }
+    if [[ -z ${ICREALSUMS:-} ]]; then
+      fetch_sums() { printf 'fetch_sums %s %s\n' "$2" "$3" >>"$T/ic/log"; cp "${ICSUMS:-$T/mirror/SHA512SUMS}" "$1/SHA512SUMS"; cp "${ICASC:-/dev/null}" "$1/SHA512SUMS.asc"; }
+    fi
+    if [[ -n ${ICTRACEVERIFY:-} ]]; then
+      verify_release() { printf 'verify_release %s\n' "$2" >>"$T/ic/log"; }
+    fi
     resolve_latest() { printf 'resolve_latest %s %s\n' "$1" "$2" >>"$T/ic/log"; RESOLVED_VERSION=161.0; RESOLVED_RELPATH=$TB_ARCH; }
     install_prereqs() { printf 'install_prereqs %s %s\n' "$1" "$2" >>"$T/ic/log"; }
     install_channel "$@"
@@ -478,6 +522,7 @@ assert_contains "$(cat "$T/ic/log")" "https://download-installer.cdn.mozilla.net
 assert_contains "$(cat "$T/ic/log")" "--proto =https" "download restricted to https"
 assert_contains "$(cat "$T/ic/log")" "http_status https://download-installer.cdn.mozilla.net" "HEAD check performed"
 assert_not_contains "$(cat "$T/ic/log")" "resolve_latest" "explicit version does not resolve latest"
+assert_eq "Installed Thunderbird 161.0 (en-US) to $T/ic/inst/thunderbird" "$(grep '^Installed' "$T/ic/out")" "final message names the explicit version, locale and target"
 
 echo old >"$T/ic/inst/thunderbird/marker"
 ic_call thunderbird 161.0 en-US >/dev/null 2>&1; assert_eq "0" "$?" "install_channel upgrades over an existing install"
@@ -488,6 +533,62 @@ ic_env
 ic_call thunderbird latest en-US >/dev/null 2>&1; assert_eq "0" "$?" "install_channel latest succeeds"
 assert_contains "$(cat "$T/ic/log")" "resolve_latest thunderbird en-US" "latest resolves the redirect"
 assert_contains "$(cat "$T/ic/log")" "fetch_sums 161.0 en-US" "latest fetches sums for the resolved version"
+ic_env
+OUT=$(ic_call thunderbird latest en-US 2>&1)
+assert_contains "$OUT" "Installed Thunderbird 161.0" "latest final message uses the redirect-resolved version, not 'latest'"
+assert_not_contains "$OUT" "Installed Thunderbird latest" "final message never says 'latest'"
+
+# no-verification-metadata path (release without SHA512SUMS, e.g. 31.3.0esr)
+TB_BZ=linux-x86_64/en-US/thunderbird-31.3.0esr.tar.bz2
+tar -C "$T/mirror/tb" -cjf "$T/old.tar.bz2" thunderbird
+ic_env
+OUT=$(ICNV=0 ICREALSUMS=1 ICSUMSSTATUS=404 ic_call thunderbird-esr 31.3.0esr en-US 2>&1); assert_eq "1" "$?" "explicit version without SHA512SUMS aborts without --no-verify"
+assert_contains "$OUT" "no verification metadata for 31.3.0esr" "no-sums abort names the version"
+assert_not_contains "$(cat "$T/ic/log")" "curl -fL" "no-sums abort downloads no archive"
+assert_eq "0" "$(find "$T/ic/inst" "$T/ic/bin" "$T/ic/apps" -mindepth 1 | wc -l | tr -d ' ')" "no-sums abort installs nothing"
+assert_eq "0" "$(find "$T/ic/tmp" -mindepth 1 | wc -l | tr -d ' ')" "no-sums abort leaves no staging"
+ic_env
+OUT=$(ICTRACEVERIFY=1 ICSRC="$T/old.tar.bz2" ICREALSUMS=1 ICSUMSSTATUS=404 ICXZ=404 ICBZ2=200 ic_call thunderbird-esr 31.3.0esr en-US 2>&1); assert_eq "0" "$?" "--no-verify installs a release without SHA512SUMS"
+assert_contains "$(cat "$T/ic/log")" "http_status https://download-installer.cdn.mozilla.net/pub/thunderbird/releases/31.3.0esr/linux-x86_64/en-US/thunderbird-31.3.0esr.tar.xz" "no-sums path probes .tar.xz first"
+assert_contains "$(cat "$T/ic/log")" "curl -fL --proto =https -o $T/ic/tmp/" "no-sums path downloads the archive"
+assert_contains "$(grep '^curl -fL' "$T/ic/log")" "/31.3.0esr/linux-x86_64/en-US/thunderbird-31.3.0esr.tar.bz2" "no-sums path falls back to .tar.bz2"
+assert_contains "$(cat "$T/ic/log")" "install_prereqs thunderbird-esr $TB_BZ" "no-sums path passes the probed .bz2 to prereqs"
+assert_not_contains "$(cat "$T/ic/log")" "verify_release" "no-sums path does not call verify_release"
+assert_not_contains "$(cat "$T/ic/log")" "/SHA512SUMS.asc" "no-sums path fetches no signature"
+assert_contains "$OUT" "WITHOUT any signature or checksum verification" "no-sums path warns loudly"
+assert_ok "no-sums path installs the binary" test -x "$T/ic/inst/thunderbird-esr/thunderbird"
+assert_contains "$OUT" "Installed Thunderbird 31.3.0esr (en-US) to $T/ic/inst/thunderbird-esr" "no-sums final message names the version"
+ic_env
+OUT=$(ICREALSUMS=1 ICSUMSSTATUS=404 ICXZ=404 ICBZ2=404 ic_call thunderbird-esr 31.3.0esr en-US 2>&1); assert_eq "1" "$?" "no-sums path with no archive aborts"
+assert_contains "$OUT" "31.3.0esr" "no-archive abort names the version"
+assert_eq "0" "$(find "$T/ic/inst" -mindepth 1 | wc -l | tr -d ' ')" "no-archive abort installs nothing"
+ic_env
+OUT=$(ICNV=0 ICREALSUMS=1 ICSUMSSTATUS=404 ic_call thunderbird-esr latest en-US 2>&1); assert_eq "1" "$?" "latest without SHA512SUMS aborts without --no-verify"
+assert_contains "$OUT" "no verification metadata for 161.0" "latest no-sums abort names the resolved version"
+ic_env
+OUT=$(ICTRACEVERIFY=1 ICREALSUMS=1 ICSUMSSTATUS=404 ic_call thunderbird latest en-US 2>&1); assert_eq "0" "$?" "latest without SHA512SUMS installs under --no-verify"
+assert_contains "$(grep '^curl -fL' "$T/ic/log")" "/161.0/linux-x86_64/en-US/thunderbird-161.0.tar.xz" "latest no-sums uses the redirect relpath"
+assert_not_contains "$(cat "$T/ic/log")" "verify_release" "latest no-sums does not call verify_release"
+ic_env
+OUT=$(ICTRACEVERIFY=1 ICREALSUMS=1 ic_call thunderbird 161.0 en-US 2>&1); assert_eq "0" "$?" "sums present + --no-verify still installs"
+assert_contains "$(cat "$T/ic/log")" "verify_release $TB_ARCH" "sums present + --no-verify still calls verify_release (checksum enforced)"
+
+# signature verification ON end to end (test key pinned via VERIFY_KEY_FPR)
+ICKEYHOME=$(mktemp -d); chmod 700 "$ICKEYHOME"
+GNUPGHOME=$ICKEYHOME gpg --batch --pinentry-mode loopback --passphrase '' --quick-gen-key 'IC Test <ic@example.invalid>' ed25519 sign 0 >/dev/null 2>&1
+GNUPGHOME=$ICKEYHOME gpg --armor --export >"$T/ic-key.asc" 2>/dev/null
+IC_FPR=$(GNUPGHOME=$ICKEYHOME gpg --with-colons --list-keys 2>/dev/null | awk -F: '/^fpr:/ { print $10; exit }')
+GNUPGHOME=$ICKEYHOME gpg --batch --detach-sign -o "$T/mirror/SHA512SUMS.sig" "$T/mirror/SHA512SUMS" 2>/dev/null
+ic_env
+OUT=$(KEY_FILE="$T/ic-key.asc" VERIFY_KEY_FPR=$IC_FPR ICNV=0 ICASC="$T/mirror/SHA512SUMS.sig" ic_call thunderbird 161.0 en-US 2>&1); assert_eq "0" "$?" "verified install succeeds with a pinned key and valid signature"
+assert_not_contains "$OUT" "NO_VERIFY" "verified install prints no skip warning"
+assert_ok "verified install installs the binary" test -x "$T/ic/inst/thunderbird/thunderbird"
+ic_env
+OUT=$(KEY_FILE="$T/ic-key.asc" VERIFY_KEY_FPR=$IC_FPR ICNV=0 ic_call thunderbird 161.0 en-US 2>&1); assert_eq "1" "$?" "verified install aborts on a bad signature"
+assert_contains "$OUT" "signature verification failed" "bad-signature abort names the step"
+assert_fails "bad-signature abort installs nothing" test -e "$T/ic/inst/thunderbird"
+GNUPGHOME=$ICKEYHOME gpgconf --kill all >/dev/null 2>&1
+rm -rf "$ICKEYHOME"; unset ICKEYHOME IC_FPR
 
 ic_env; mkdir -p "$T/ic/inst/thunderbird"; echo keep >"$T/ic/inst/thunderbird/marker"
 printf '0000  %s\n' "$TB_ARCH" >"$T/bad-sums"
@@ -528,6 +629,8 @@ for failstep in chown ln desktop; do
   assert_fails "upgrade ($failstep): no previous residue" test -e "$T/ic/inst/thunderbird.previous"
   assert_eq "$T/ic/oldlink" "$(readlink "$T/ic/bin/thunderbird")" "upgrade ($failstep): old symlink restored"
   assert_eq "olddesktop" "$(cat "$T/ic/apps/thunderbird.desktop")" "upgrade ($failstep): old desktop file restored"
+  assert_contains "$(cat "$T/ic/log")" "sudo cp -a --no-preserve=ownership -- $T/ic/tmp/" "upgrade ($failstep): restore does not keep the invoking user's ownership"
+  assert_not_contains "$(grep '^sudo cp' "$T/ic/log")" "sudo cp -a -- " "upgrade ($failstep): no ownership-preserving restore"
   assert_eq "0" "$(find "$T/ic/tmp" -mindepth 1 | wc -l | tr -d ' ')" "upgrade ($failstep): staging removed"
 done
 ic_env; mkdir -p "$T/ic/inst/thunderbird"; echo keep >"$T/ic/inst/thunderbird/marker"
@@ -737,7 +840,23 @@ parse_args -e -rl 153.8.0esr; assert_eq "thunderbird-esr" "$CHANNEL" "-rl agrees
 assert_fails "-rl mismatched channel" parse_args -l -rl 153.8.0esr
 assert_fails "-rl invalid version" parse_args -rl banana
 assert_fails "-rl menu without a tty" parse_args -rl </dev/null
-assert_fails "-rl menu clashes with -e" parse_args -e -rl </dev/null
+assert_fails "-e -rl menu without a tty" parse_args -e -rl </dev/null
+{
+  stdin_is_tty() { return 0; }
+  parse_args -e -rl; assert_eq "thunderbird-esr|1|install" "$CHANNEL|$PICK_VERSION|$ACTION" "-e -rl opens the esr menu"
+  parse_args -rl -e; assert_eq "thunderbird-esr|1" "$CHANNEL|$PICK_VERSION" "-rl -e opens the esr menu"
+  parse_args -rl -b; assert_eq "thunderbird-beta|1" "$CHANNEL|$PICK_VERSION" "-rl -b opens the beta menu"
+  parse_args -rl; assert_eq "thunderbird|1|install" "$CHANNEL|$PICK_VERSION|$ACTION" "bare -rl opens the stable menu"
+  parse_args -l -rl; assert_eq "thunderbird|1" "$CHANNEL|$PICK_VERSION" "-l -rl opens the stable menu"
+  parse_args -e; assert_eq "thunderbird-esr|0" "$CHANNEL|$PICK_VERSION" "-e alone does not open the menu"
+  assert_fails "-u -rl still rejected with a tty" parse_args -u -rl
+  assert_fails "-u -e -rl still rejected with a tty" parse_args -u -e -rl
+  assert_fails "-rl -e 162.0b3 is still a channel conflict" parse_args -rl -e 162.0b3
+  assert_fails "-e -b -rl is still a channel conflict" parse_args -e -b -rl
+  assert_fails "-bp -rl still rejected with a tty" parse_args -bp -rl
+  unset -f stdin_is_tty
+  stdin_is_tty() { [[ -t 0 ]]; }
+}
 assert_fails "-u without channel" parse_args -u
 assert_fails "-u with a version" parse_args -u -l 161.0
 assert_fails "-u with -rl menu" parse_args -u -rl
@@ -803,8 +922,12 @@ out=$(m9 -l --lang en-US); assert_contains "$out" "install thunderbird|latest|en
 assert_eq "1.1.0" "$(m9 --version)" "main --version"
 assert_contains "$(m9 -h)" "Usage:" "main -h prints usage"
 assert_eq "check" "$( (check_upstream() { echo check; }; main --check) 2>&1)" "main --check dispatches to check_upstream"
-out=$( (VERSIONS_JSON='{"x":"y"}'; m9 -l --lang en-US) 2>&1); assert_eq "1" "$(printf '%s\n' "$out" | grep -c '^Error:')" "metadata failure reports exactly one error"
-assert_not_contains "$out" "install thunderbird" "metadata failure stops before installing"
+out=$( (VERSIONS_JSON=''; load_versions() { echo LOADED; }; m9 -l --lang en-US) 2>&1); assert_eq "install thunderbird|latest|en-US" "$out" "main latest install neither loads nor prints metadata"
+assert_not_contains "$out" "Latest" "main prints no pre-redirect 'Latest' version line"
+out=$( (export ARCH=aarch64; m9 -l --lang en-US) 2>&1); assert_eq "1" "$(printf '%s\n' "$out" | grep -c '^Error:')" "main install refuses non-x86_64"
+assert_not_contains "$out" "install thunderbird" "arch refusal stops before installing"
+out=$( (export ARCH=aarch64; choose_locale() { echo LOCALE_ASKED; }; load_versions() { echo META; }; m9 -l) 2>&1); assert_not_contains "$out" "LOCALE_ASKED" "arch check runs before the locale prompt"
+assert_not_contains "$out" "META" "arch check runs before any metadata fetch"
 assert_eq "1" "$(NO_VERIFY=1 bash -c 'source "$1"; install_channel() { printf "%s" "$NO_VERIFY"; }; main -l 161.0' _ "$ROOT/thunderbird_installer.sh" </dev/null 2>&1 | grep -c '^0$')" "main resets inherited NO_VERIFY before install"
 out=$(m9 -l 161.0 -u 2>&1); assert_contains "$out" "Usage:" "usage printed on a conflicting action"
 assert_not_contains "$out" "install thunderbird" "conflict runs nothing"

@@ -161,7 +161,11 @@ infer_channel() {
 }
 
 require_x86_64() {
-  local arch=${ARCH:-$(uname -m)}
+  local arch
+  arch=$(uname -m)
+  if [[ ${TBI_TEST:-0} == 1 && -n ${ARCH:-} ]]; then
+    arch=$ARCH
+  fi
   [[ $arch == x86_64 ]] || die "unsupported architecture '$arch': only x86_64 is supported"
 }
 
@@ -279,9 +283,15 @@ verify_checksum() {
     die "checksum mismatch for $relpath"
 }
 
+sums_available() {
+  [[ $(http_status "$(release_dir "$1")/SHA512SUMS") == 200 ]]
+}
+
 fetch_sums() {
   local dest=$1 version=$2 lang=$3 name
   need_net
+  sums_available "$version" ||
+    die "no verification metadata for $version (SHA512SUMS unavailable)"
   mkdir -p "$dest" || die "cannot create $dest"
   for name in SHA512SUMS SHA512SUMS.asc; do
     curl -fsSL -o "$dest/$name" "$(release_dir "$version")/$name" ||
@@ -379,9 +389,11 @@ valid_locale() {
 }
 
 locale_by_index() {
+  local n
   [[ $1 =~ ^[0-9]+$ ]] || return 1
-  (($1 >= 1 && $1 <= ${#LANG_CODES[@]})) || return 1
-  printf '%s\n' "${LANG_CODES[$(($1 - 1))]}"
+  n=$((10#$1))
+  ((n >= 1 && n <= ${#LANG_CODES[@]})) || return 1
+  printf '%s\n' "${LANG_CODES[$((n - 1))]}"
 }
 
 choose_locale() {
@@ -407,6 +419,7 @@ choose_locale() {
 version_by_index() {
   local channel=$1 n=$2 list
   [[ $n =~ ^[0-9]+$ ]] || return 1
+  n=$((10#$n))
   [[ -n ${RELEASES_JSON:-} ]] || load_releases
   list=$(versions_from_json "$RELEASES_JSON" "$channel") || return 1
   ((n >= 1 && n <= $(printf '%s\n' "$list" | grep -c .))) || return 1
@@ -545,10 +558,28 @@ pkg_installed() {
   dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -qx 'install ok installed'
 }
 
+have_cmd() {
+  command -v "$1" >/dev/null 2>&1
+}
+
 install_prereqs() {
-  local relpath=$2 pkg wanted missing=()
-  [[ $(distro_group) == Debian ]] ||
-    die "unsupported distribution: automatic prerequisite installation only supports Debian-based systems"
+  local relpath=$2 pkg cmd wanted missing=()
+  if [[ $(distro_group) != Debian ]]; then
+    [[ $NO_VERIFY == 1 ]] || wanted=("$GPG")
+    case $relpath in
+      *.tar.bz2) wanted+=(bzip2) ;;
+      *.tar.xz) wanted+=(xz) ;;
+    esac
+    for cmd in "${wanted[@]}"; do
+      have_cmd "$cmd" || missing+=("$cmd")
+    done
+    ((${#missing[@]} == 0)) && return 0
+    if [[ $DRY_RUN == 1 ]]; then
+      warn "missing prerequisites: ${missing[*]} (automatic installation only supports Debian-based systems)"
+      return 0
+    fi
+    die "missing prerequisites: ${missing[*]}; automatic installation only supports Debian-based systems, install them yourself"
+  fi
   wanted=(menu debianutils gnupg)
   case $relpath in
     *.tar.bz2) wanted+=(bzip2) ;;
@@ -571,7 +602,7 @@ backup_path() {
 restore_path() {
   as_root rm -f -- "$2" || warn "rollback: cannot remove $2"
   if [[ -e $1 || -L $1 ]]; then
-    as_root cp -a -- "$1" "$2" || warn "rollback: cannot restore $2"
+    as_root cp -a --no-preserve=ownership -- "$1" "$2" || warn "rollback: cannot restore $2"
   fi
 }
 
@@ -618,7 +649,7 @@ plan_install() {
       "$channel" "$(latest_url "$channel" "$lang")" "$version"
   fi
   relpath=linux-x86_64/$lang/thunderbird-$version.tar.xz
-  printf '# dry run: archive extension (.tar.xz assumed) is confirmed from SHA512SUMS at install time\n'
+  printf '# dry run: archive extension (.tar.xz assumed) is confirmed at install time from the redirect (latest) or SHA512SUMS (a specific version)\n'
   dir=$(release_dir "$version")
   run curl -fsSL -o "$staging/SHA512SUMS" "$dir/SHA512SUMS"
   run curl -fsSL -o "$staging/SHA512SUMS.asc" "$dir/SHA512SUMS.asc"
@@ -633,7 +664,7 @@ plan_install() {
 }
 
 install_channel() {
-  local channel=$1 version=$2 lang=$3 sums relpath url unpacked target status
+  local channel=$1 version=$2 lang=$3 sums relpath='' url unpacked target status have_sums ext probe
   require_x86_64
   case $channel in
     thunderbird | thunderbird-esr | thunderbird-beta) ;;
@@ -662,12 +693,29 @@ install_channel() {
     resolve_latest "$channel" "$lang"
     version=$RESOLVED_VERSION
     relpath=$RESOLVED_RELPATH
-    fetch_sums "$STAGING_DIR" "$version" "$lang"
+  fi
+
+  have_sums=1
+  if [[ $NO_VERIFY == 1 ]] && ! sums_available "$version"; then
+    have_sums=0
+    warn "NO_VERIFY=1: $version has no SHA512SUMS; installing WITHOUT any signature or checksum verification"
   else
     fetch_sums "$STAGING_DIR" "$version" "$lang"
+  fi
+
+  if [[ -z $relpath && $have_sums == 1 ]]; then
     sums=$(cat "$STAGING_DIR/SHA512SUMS") || die "cannot read SHA512SUMS"
     relpath=$(sums_path "$sums" "$version" "$lang") ||
       die "no linux-x86_64/$lang archive for $channel $version in SHA512SUMS"
+  elif [[ -z $relpath ]]; then
+    for ext in xz bz2; do
+      probe=linux-x86_64/$lang/thunderbird-$version.tar.$ext
+      if [[ $(http_status "$(archive_url "$version" "$lang" "$probe")") == 200 ]]; then
+        relpath=$probe
+        break
+      fi
+    done
+    [[ -n $relpath ]] || die "no linux-x86_64/$lang archive (.tar.xz or .tar.bz2) found for $channel $version"
   fi
 
   install_prereqs "$channel" "$relpath"
@@ -679,7 +727,9 @@ install_channel() {
   [[ $status == 200 ]] || die "download not available (HTTP ${status:-none}): $url"
   mkdir -p "$STAGING_DIR/${relpath%/*}" || die "cannot create staging directory"
   curl -fL --proto '=https' -o "$STAGING_DIR/$relpath" "$url" || die "download failed: $url"
-  verify_release "$STAGING_DIR" "$relpath"
+  if [[ $have_sums == 1 ]]; then
+    verify_release "$STAGING_DIR" "$relpath"
+  fi
 
   mkdir -p "$unpacked" || die "cannot create $unpacked"
   tar -xf "$STAGING_DIR/$relpath" --no-same-owner -C "$unpacked" || die "failed to extract $relpath"
@@ -700,6 +750,7 @@ install_channel() {
   finalize_install "$target"
   cleanup_staging
   trap - EXIT INT TERM HUP
+  printf 'Installed Thunderbird %s (%s) to %s\n' "$version" "$lang" "$target"
 }
 
 valid_channel() {
@@ -958,6 +1009,10 @@ set_channel() {
   CHANNEL=$1
 }
 
+stdin_is_tty() {
+  [[ -t 0 ]]
+}
+
 parse_args() {
   ACTION='' CHANNEL='' REQUESTED_VERSION='' LANG_CODE='' BACKUP_DEST='' PICK_VERSION=0 NO_VERIFY=0
   local arg value menu=0 lang_given=0 no_verify_given=0
@@ -996,7 +1051,6 @@ parse_args() {
             if [[ -n $value ]]; then
               set_channel "$(infer_channel "$value")"
             else
-              set_channel thunderbird
               menu=1
             fi
             ;;
@@ -1017,6 +1071,10 @@ parse_args() {
     shift
   done
 
+  if ((menu == 1)) && [[ -z $CHANNEL ]]; then
+    CHANNEL=thunderbird
+  fi
+
   if [[ -z $ACTION ]]; then
     [[ -n $CHANNEL ]] || usage_error "no action given"
     ACTION=install
@@ -1033,7 +1091,7 @@ parse_args() {
         valid_version "$CHANNEL" "$REQUESTED_VERSION" ||
           die "invalid version '$REQUESTED_VERSION' for channel $CHANNEL"
       elif ((menu == 1)); then
-        [[ -t 0 ]] || die "-rl without a version requires an interactive terminal"
+        stdin_is_tty || die "-rl without a version requires an interactive terminal"
         PICK_VERSION=1
       fi
       ;;
@@ -1050,7 +1108,7 @@ parse_args() {
 }
 
 main() {
-  local version lang latest
+  local version lang
   parse_args "$@"
   case $ACTION in
     help)
@@ -1075,15 +1133,13 @@ main() {
       fi
       ;;
     install)
+      require_x86_64
       lang=$(choose_locale) || exit 1
       version=$REQUESTED_VERSION
       if [[ -z $version ]]; then
         if ((PICK_VERSION == 1)); then
           version=$(choose_version "$CHANNEL") || exit 1
         else
-          [[ -n $VERSIONS_JSON ]] || load_versions
-          latest=$(require_version "$CHANNEL") || exit 1
-          printf 'Latest %s version: %s\n' "$CHANNEL" "$latest" >&2
           version=latest
         fi
       fi
