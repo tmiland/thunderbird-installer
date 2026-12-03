@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    paths:
+      - thunderbird_installer.sh
+      - tests/**
+      - .github/workflows/**
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax check
+        run: bash -n thunderbird_installer.sh tests/run_tests.sh
+      - name: ShellCheck
+        run: shellcheck -S warning thunderbird_installer.sh tests/run_tests.sh
+      - name: Test suite
+        run: bash tests/run_tests.sh
