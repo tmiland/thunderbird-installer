@@ -735,7 +735,7 @@ backup_name() {
 }
 
 read_profile() {
-  local ini=$1 line section= key value choice i
+  local ini=$1 line section='' key value choice i
   local -A names=() paths=() rels=()
   local -a order=()
   [[ -r $ini ]] || return 1
@@ -788,7 +788,7 @@ backup_profile() {
   local ini=$tb_dir/profiles.ini
   local archive tmp
   [[ -f $ini ]] || die "no Thunderbird profile found: $ini does not exist"
-  PROFILE_PATH= PROFILE_ID=
+  PROFILE_PATH='' PROFILE_ID=''
   read_profile "$ini" || die "could not select a profile from $ini"
   [[ -d $PROFILE_PATH ]] || die "profile directory not found: $PROFILE_PATH"
   archive=$dest/$(backup_name "$PROFILE_PATH")

@@ -19,6 +19,11 @@ assert_contains() {
 assert_not_contains() {
   if [[ "$1" != *"$2"* ]]; then pass "$3"; else fail "$3 ('$2' found)"; fi
 }
+assert_ok() {
+  local msg=$1
+  shift
+  if "$@"; then pass "$msg"; else fail "$msg (condition false)"; fi
+}
 assert_fails() {
   local msg=$1
   shift
@@ -171,6 +176,7 @@ REL=linux-x86_64/en-US/thunderbird-161.0.tar.xz
 mkdir -p "$TMP/$(dirname "$REL")"; printf 'payload\n' >"$TMP/$REL"
 (cd "$TMP" && sha512sum "$REL" >SHA512SUMS)
 GNUPGHOME=$KEYHOME gpg --batch --detach-sign -o "$TMP/SHA512SUMS.asc" "$TMP/SHA512SUMS" 2>/dev/null
+# shellcheck disable=SC2034 # read by the sourced installer (fetch_key)
 KEY_FILE="$TMP/testkey.asc"
 WORK=$(mktemp -d)
 
@@ -216,7 +222,7 @@ mv "$TMP/SHA512SUMS.good" "$TMP/SHA512SUMS"
 assert_fails "verify_signature rejects missing asc" verify_signature "$WORK/gh5" "$TMP/testkey.asc" "$TMP/SHA512SUMS" "$TMP/missing.asc"
 
 (verify_release "$TMP" "$REL") >/dev/null 2>&1; assert_eq "0" "$?" "verify_release passes with valid key, sig and checksum"
-assert_eq "0" "$([[ -s $TMP/mozilla-releases.asc ]]; echo $?)" "verify_release stores key in dir"
+assert_ok "verify_release stores key in dir" test -s "$TMP/mozilla-releases.asc"
 assert_fails "verify_release rejects wrong pin" env KEY_FILE="$TMP/testkey.asc" VERIFY_KEY_FPR=deadbeef bash -c 'source "$1"; verify_release "$2" "$3"' _ "$ROOT/thunderbird_installer.sh" "$TMP" "$REL"
 assert_contains "$(env KEY_FILE="$TMP/testkey.asc" VERIFY_KEY_FPR=deadbeef bash -c 'source "$1"; verify_release "$2" "$3"' _ "$ROOT/thunderbird_installer.sh" "$TMP" "$REL" 2>&1)" "key fingerprint mismatch" "verify_release wrong pin fails at pin step"
 assert_contains "$( (NO_VERIFY=1 verify_release "$TMP" "$REL") 2>&1)" "NO_VERIFY" "NO_VERIFY prints a warning"
@@ -236,7 +242,7 @@ assert_fails "fetch_sums offline dies" fetch_sums "$WORK/dl3" 161.0 en-US
 mkdir -p "$WORK/mirror/161.0/linux-x86_64/en-US"
 cp "$TMP/SHA512SUMS" "$TMP/SHA512SUMS.asc" "$WORK/mirror/161.0/linux-x86_64/en-US/"
 NO_NETWORK=0 DOWNLOAD_BASE_URL="file://$WORK/mirror" bash -c 'source "$1"; fetch_sums "$2" 161.0 en-US' _ "$ROOT/thunderbird_installer.sh" "$WORK/dl4" >/dev/null 2>&1
-assert_eq "0" "$([[ -s $WORK/dl4/SHA512SUMS && -s $WORK/dl4/SHA512SUMS.asc ]]; echo $?)" "fetch_sums downloads both files"
+assert_ok "fetch_sums downloads both files" test -s "$WORK/dl4/SHA512SUMS" -a -s "$WORK/dl4/SHA512SUMS.asc"
 
 BHOME=$(mktemp -d); chmod 700 "$BHOME"
 GNUPGHOME=$BHOME gpg --batch --pinentry-mode loopback --passphrase '' --quick-gen-key 'Attacker <evil@example.invalid>' ed25519 sign 0 >/dev/null 2>&1
@@ -360,11 +366,12 @@ assert_contains "$(cat "$T/apps3/thunderbird.desktop" 2>/dev/null)" "Exec=remote
 assert_contains "$(cat "$T/apps3/thunderbird.desktop" 2>/dev/null)" "Icon=$T/opt/thunderbird/chrome" "fallback copy gets icon rewritten"
 SCRIPT_DIR="$T" APPLICATIONS_DIR="$T/apps4"
 (update-menus() { : >"$T/menus-ran"; }; install_desktop thunderbird) >/dev/null 2>&1
-assert_eq "0" "$([[ -e $T/menus-ran ]]; echo $?)" "update-menus runs when available"
+assert_ok "update-menus runs when available" test -e "$T/menus-ran"
 mkdir -p "$T/pathbin"; for _b in tee mkdir cat; do ln -s "$(command -v $_b)" "$T/pathbin/$_b"; done; unset _b
+# shellcheck disable=SC2123 # intentional: restrict PATH inside this subshell only
 (PATH="$T/pathbin"; APPLICATIONS_DIR="$T/apps5"; install_desktop thunderbird) >/dev/null 2>&1
-assert_eq "0" "$([[ -s $T/menus-shim-log ]]; echo $?)" "update-menus shim (not the host tool) was used by earlier runs"
-assert_eq "0" "$([[ -s $T/apps5/thunderbird.desktop ]]; echo $?)" "install_desktop succeeds without update-menus"
+assert_ok "update-menus shim (not the host tool) was used by earlier runs" test -s "$T/menus-shim-log"
+assert_ok "install_desktop succeeds without update-menus" test -s "$T/apps5/thunderbird.desktop"
 
 assert_eq "1" "$(
   curl() { printf '%s' "$*" >"$T/curl-args"; printf 'https://download-installer.cdn.mozilla.net/pub/thunderbird/releases/128.11.1esr/linux-x86_64/nb-NO/thunderbird-128.11.1esr.tar.bz2'; }
@@ -441,7 +448,7 @@ ic_call() {
       install_desktop() { printf 'partial\n' >"$APPLICATIONS_DIR/$1.desktop"; return 1; }
     fi
     curl() {
-      local out= prev= a
+      local out='' prev='' a
       for a in "$@"; do [[ $prev == -o ]] && out=$a; prev=$a; done
       printf 'curl %s\n' "$*" >>"$T/ic/log"
       [[ -n $out ]] || return 22
@@ -457,7 +464,7 @@ ic_call() {
 
 ic_env
 ic_call thunderbird 161.0 en-US >"$T/ic/out" 2>&1; assert_eq "0" "$?" "install_channel succeeds on a good release"
-assert_eq "0" "$([[ -x $T/ic/inst/thunderbird/thunderbird && -f $T/ic/inst/thunderbird/application.ini ]]; echo $?)" "binary installed under THUNDERBIRD_INSTALL_DIR/channel"
+assert_ok "binary installed under THUNDERBIRD_INSTALL_DIR/channel" test -x "$T/ic/inst/thunderbird/thunderbird" -a -f "$T/ic/inst/thunderbird/application.ini"
 assert_eq "$T/ic/inst/thunderbird/thunderbird" "$(readlink "$T/ic/bin/thunderbird")" "symlink points at installed binary"
 assert_contains "$(cat "$T/ic/apps/thunderbird.desktop")" "Icon=$T/ic/inst/thunderbird/chrome/icons/default/default128.png" "desktop installed with icon path"
 assert_fails "no previous left after success" test -e "$T/ic/inst/thunderbird.previous"
@@ -493,7 +500,7 @@ assert_not_contains "$(cat "$T/ic/log")" "curl -fL" "no download after failed HE
 for bad in noini noexec; do
   ic_env; mkdir -p "$T/ic/inst/thunderbird"; echo keep >"$T/ic/inst/thunderbird/marker"
   tar -C "$T/mirror-$bad" -cJf "$T/bad-$bad.tar.xz" thunderbird
-  (cd "$T" && mkdir -p badsums-$bad/$(dirname "$TB_ARCH") && cp "bad-$bad.tar.xz" "badsums-$bad/$TB_ARCH" && cd badsums-$bad && sha512sum "$TB_ARCH" >SHA512SUMS)
+  (cd "$T" && mkdir -p "badsums-$bad/$(dirname "$TB_ARCH")" && cp "bad-$bad.tar.xz" "badsums-$bad/$TB_ARCH" && cd "badsums-$bad" && sha512sum "$TB_ARCH" >SHA512SUMS)
   ICSRC="$T/bad-$bad.tar.xz" ICSUMS="$T/badsums-$bad/SHA512SUMS" ic_call thunderbird 161.0 en-US >"$T/ic/out" 2>&1; assert_eq "1" "$?" "install_channel rejects archive ($bad)"
   assert_eq "keep" "$(cat "$T/ic/inst/thunderbird/marker")" "existing install untouched ($bad)"
   assert_eq "0" "$(find "$T/ic/tmp" -mindepth 1 | wc -l | tr -d ' ')" "staging removed ($bad)"
@@ -520,20 +527,24 @@ for failstep in chown ln desktop; do
   assert_eq "0" "$(find "$T/ic/tmp" -mindepth 1 | wc -l | tr -d ' ')" "upgrade ($failstep): staging removed"
 done
 ic_env; mkdir -p "$T/ic/inst/thunderbird"; echo keep >"$T/ic/inst/thunderbird/marker"
+# shellcheck disable=SC2209 # ICFAIL is a per-call environment variable read by ic_call
 ICFAIL=ln ic_call thunderbird 161.0 en-US >"$T/ic/out" 2>&1
 assert_contains "$(cat "$T/ic/out")" "linking" "rollback error names the failed step (symlink)"
 ic_env
+# shellcheck disable=SC2209 # ICFAIL is a per-call environment variable read by ic_call
 ICFAIL=chown ic_call thunderbird 161.0 en-US >"$T/ic/out" 2>&1
 assert_contains "$(cat "$T/ic/out")" "ownership" "rollback error names the failed step (chown)"
 ic_env
+# shellcheck disable=SC2209 # ICFAIL is a per-call environment variable read by ic_call
 ICFAIL=desktop ic_call thunderbird 161.0 en-US >"$T/ic/out" 2>&1
 assert_contains "$(cat "$T/ic/out")" "desktop file" "rollback error names the failed step (desktop)"
 ic_env; mkdir -p "$T/ic/inst/thunderbird"; echo keep >"$T/ic/inst/thunderbird/marker"
 ic_call thunderbird 161.0 en-US >/dev/null 2>&1; assert_eq "0" "$?" "upgrade after rollback tests still succeeds"
 assert_fails "success leaves no previous residue" test -e "$T/ic/inst/thunderbird.previous"
-assert_eq "0" "$([[ -x $T/ic/inst/thunderbird/thunderbird ]]; echo $?)" "success installs new tree"
+assert_ok "success installs new tree" test -x "$T/ic/inst/thunderbird/thunderbird"
 
 ic_env; mkdir -p "$T/ic/inst/thunderbird.previous"; echo lastgood >"$T/ic/inst/thunderbird.previous/marker"
+# shellcheck disable=SC2209 # ICFAIL is a per-call environment variable read by ic_call
 ICFAIL=ln ic_call thunderbird 161.0 en-US >"$T/ic/out" 2>&1; assert_eq "1" "$?" "orphan previous: post-swap failure aborts"
 assert_eq "lastgood" "$(cat "$T/ic/inst/thunderbird/marker" 2>/dev/null)" "orphan previous: last good tree is back in place"
 assert_fails "orphan previous: no new tree left" test -e "$T/ic/inst/thunderbird/application.ini"
