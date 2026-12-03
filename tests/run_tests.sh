@@ -74,5 +74,13 @@ assert_fails "require_version offline without fixture dies" require_version thun
 VERSIONS_JSON=$(VERSIONS_FILE="$ROOT/tests/fixtures/thunderbird_versions.json" bash -c 'source "$1"; load_versions; printf "%s" "$VERSIONS_JSON"' _ "$ROOT/thunderbird_installer.sh")
 assert_contains "$VERSIONS_JSON" "162.0b3" "load_versions reads VERSIONS_FILE"
 
+EMPTY_FIXTURE=$(mktemp); WS_FIXTURE=$(mktemp); printf ' \n\t\n' >"$WS_FIXTURE"
+assert_fails "load_versions aborts on empty VERSIONS_FILE" env VERSIONS_FILE="$EMPTY_FIXTURE" bash -c 'source "$1"; load_versions' _ "$ROOT/thunderbird_installer.sh"
+assert_fails "load_versions aborts on whitespace-only VERSIONS_FILE" env VERSIONS_FILE="$WS_FIXTURE" bash -c 'source "$1"; load_versions' _ "$ROOT/thunderbird_installer.sh"
+rm -f "$EMPTY_FIXTURE" "$WS_FIXTURE"
+EMPTY_DIR=$(mktemp -d); : >"$EMPTY_DIR/thunderbird_versions.json"
+assert_fails "load_versions aborts on empty fetch response" env NO_NETWORK=0 PRODUCT_DETAILS_URL="file://$EMPTY_DIR" bash -c 'source "$1"; load_versions' _ "$ROOT/thunderbird_installer.sh"
+rm -rf "$EMPTY_DIR"
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]
