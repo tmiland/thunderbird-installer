@@ -271,6 +271,11 @@ rm -rf "$TMP" "$KEYHOME" "$BHOME" "$WORK"
 
 T6=$(mktemp -d)
 T=$T6
+OLD_PATH=$PATH
+mkdir -p "$T/shimbin"
+printf '#!/bin/sh\necho hit >>"%s/menus-shim-log"\n' "$T" >"$T/shimbin/update-menus"; chmod +x "$T/shimbin/update-menus"
+PATH="$T/shimbin:$PATH"
+assert_eq "$T/shimbin/update-menus" "$(command -v update-menus)" "update-menus resolves to the test shim, not the host tool"
 mkdir -p "$T/opt/thunderbird" "$T/new"; echo old > "$T/opt/thunderbird/marker"; echo new > "$T/new/marker"
 SUDO=()
 swap_install "$T/new" "$T/opt/thunderbird"
@@ -289,6 +294,44 @@ mkdir -p "$T/opt/stale.previous" "$T/opt/stale" "$T/stale-new"; echo s > "$T/opt
 swap_install "$T/stale-new" "$T/opt/stale"
 assert_fails "stale previous is replaced, not nested" test -e "$T/opt/stale.previous/stale"
 assert_eq "n" "$(cat "$T/opt/stale/marker")" "swap over stale previous installs new tree"
+
+mkdir -p "$T/opt/orphan.previous" "$T/orphan-new"; echo lastgood >"$T/opt/orphan.previous/marker"; echo n >"$T/orphan-new/marker"
+swap_install "$T/orphan-new" "$T/opt/orphan"
+assert_eq "n" "$(cat "$T/opt/orphan/marker")" "swap with orphan previous installs new tree"
+assert_eq "lastgood" "$(cat "$T/opt/orphan.previous/marker")" "orphan previous is recovered and kept as previous"
+assert_fails "failed swap with orphan previous restores the last good tree" swap_install "$T/missing" "$T/opt/orphan"
+assert_eq "n" "$(cat "$T/opt/orphan/marker")" "orphan recovery: target intact after failed swap"
+rm -rf "$T/opt/orphan.previous" "$T/opt/orphan"
+mkdir -p "$T/opt/orphan2.previous" "$T/orphan2-new"; echo lastgood >"$T/opt/orphan2.previous/marker"
+assert_fails "swap with orphan previous and missing source fails" swap_install "$T/missing" "$T/opt/orphan2"
+assert_eq "lastgood" "$(cat "$T/opt/orphan2/marker")" "orphan previous survives a failed swap as the target"
+assert_fails "orphan previous consumed by recovery" test -e "$T/opt/orphan2.previous"
+
+# a failed move that leaves a partial target must not nest the restored tree
+mkdir -p "$T/opt/part" "$T/part-new"; echo old >"$T/opt/part/marker"; echo new >"$T/part-new/marker"
+(
+  as_root() {
+    if [[ $1 == mv && $4 == "$T/part-new" ]]; then
+      mkdir -p "$5"; echo half >"$5/partial"; return 1
+    fi
+    "$@"
+  }
+  swap_install "$T/part-new" "$T/opt/part"
+) >/dev/null 2>&1; assert_eq "1" "$?" "swap with failing staged move aborts"
+assert_eq "old" "$(cat "$T/opt/part/marker")" "partial target removed and old tree restored"
+assert_fails "partial file removed" test -e "$T/opt/part/partial"
+assert_fails "restored tree is not nested" test -e "$T/opt/part/part.previous"
+assert_fails "no previous left after partial-move failure" test -e "$T/opt/part.previous"
+(
+  as_root() {
+    if [[ $1 == mv && $4 == "$T/part-new" ]]; then
+      mkdir -p "$5"; echo half >"$5/partial"; return 1
+    fi
+    "$@"
+  }
+  swap_install "$T/part-new" "$T/opt/part-first"
+) >/dev/null 2>&1
+assert_fails "first-install partial target is removed" test -e "$T/opt/part-first"
 
 as_root_log=$(SUDO=(echo); as_root mv a b)
 assert_eq "mv a b" "$as_root_log" "as_root runs the command through SUDO"
@@ -320,6 +363,7 @@ SCRIPT_DIR="$T" APPLICATIONS_DIR="$T/apps4"
 assert_eq "0" "$([[ -e $T/menus-ran ]]; echo $?)" "update-menus runs when available"
 mkdir -p "$T/pathbin"; for _b in tee mkdir cat; do ln -s "$(command -v $_b)" "$T/pathbin/$_b"; done; unset _b
 (PATH="$T/pathbin"; APPLICATIONS_DIR="$T/apps5"; install_desktop thunderbird) >/dev/null 2>&1
+assert_eq "0" "$([[ -s $T/menus-shim-log ]]; echo $?)" "update-menus shim (not the host tool) was used by earlier runs"
 assert_eq "0" "$([[ -s $T/apps5/thunderbird.desktop ]]; echo $?)" "install_desktop succeeds without update-menus"
 
 assert_eq "1" "$(
@@ -385,7 +429,7 @@ ic_call() {
   # runs install_channel in a subshell with all externals stubbed; $ICSRC is the archive served for the download
   (
     export TMPDIR="$T/ic/tmp" THUNDERBIRD_INSTALL_DIR="$T/ic/inst" BIN_DIR="$T/ic/bin" APPLICATIONS_DIR="$T/ic/apps"
-    export NO_NETWORK=0 NO_VERIFY=1 SCRIPT_DIR="$ROOT"
+    export NO_NETWORK=${ICNET:-0} NO_VERIFY=1 SCRIPT_DIR="$ROOT"
     SUDO=(sudo_stub)
     sudo_stub() {
       printf 'sudo %s\n' "$*" >>"$T/ic/log"
@@ -489,6 +533,12 @@ ic_call thunderbird 161.0 en-US >/dev/null 2>&1; assert_eq "0" "$?" "upgrade aft
 assert_fails "success leaves no previous residue" test -e "$T/ic/inst/thunderbird.previous"
 assert_eq "0" "$([[ -x $T/ic/inst/thunderbird/thunderbird ]]; echo $?)" "success installs new tree"
 
+ic_env; mkdir -p "$T/ic/inst/thunderbird.previous"; echo lastgood >"$T/ic/inst/thunderbird.previous/marker"
+ICFAIL=ln ic_call thunderbird 161.0 en-US >"$T/ic/out" 2>&1; assert_eq "1" "$?" "orphan previous: post-swap failure aborts"
+assert_eq "lastgood" "$(cat "$T/ic/inst/thunderbird/marker" 2>/dev/null)" "orphan previous: last good tree is back in place"
+assert_fails "orphan previous: no new tree left" test -e "$T/ic/inst/thunderbird/application.ini"
+assert_fails "orphan previous: no previous residue" test -e "$T/ic/inst/thunderbird.previous"
+
 ic_env
 ARCH=aarch64 ic_call thunderbird 161.0 en-US >/dev/null 2>&1; assert_eq "1" "$?" "install_channel refuses non-x86_64"
 assert_eq "0" "$(find "$T/ic/tmp" -mindepth 1 | wc -l | tr -d ' ')" "arch refusal creates no staging"
@@ -500,7 +550,11 @@ assert_eq "0" "$(find "$T/ic/inst" "$T/ic/bin" "$T/ic/apps" -mindepth 1 | wc -l 
 ic_env
 OUT=$(DRY_RUN=1 ic_call thunderbird 161.0 en-US 2>&1); assert_eq "0" "$?" "dry-run install_channel exits 0"
 assert_contains "$OUT" "curl -fL --proto =https" "dry-run prints the curl download"
-assert_contains "$OUT" "mv -- $T/ic/tmp/" "dry-run prints the mv swap from staging"
+assert_contains "$OUT" "mv -T -- $T/ic/tmp/" "dry-run prints the mv swap from staging"
+assert_contains "$OUT" "SHA512SUMS" "dry-run prints the planned SHA512SUMS download"
+assert_contains "$OUT" "thunderbird-161.0.tar.xz" "dry-run prints the archive for an explicit version"
+assert_not_contains "$(cat "$T/ic/log")" "fetch_sums" "dry-run explicit version fetches no sums"
+assert_not_contains "$(cat "$T/ic/log")" "http_status" "dry-run makes no HEAD request"
 assert_contains "$OUT" "/unpacked/thunderbird $T/ic/inst/thunderbird" "dry-run swap targets the channel dir"
 assert_contains "$OUT" "ln -sfn $T/ic/inst/thunderbird/thunderbird $T/ic/bin/thunderbird" "dry-run prints the symlink"
 assert_contains "$OUT" "tar -xf" "dry-run prints the extraction"
@@ -511,11 +565,17 @@ assert_not_contains "$(cat "$T/ic/log")" "curl " "dry-run never downloads the ar
 assert_not_contains "$(cat "$T/ic/log")" "sudo " "dry-run runs nothing privileged"
 assert_eq "0" "$(find "$T/ic/tmp" -mindepth 1 | wc -l | tr -d ' ')" "dry-run leaves no staging"
 ic_env
+OUT=$(ICNET=1 DRY_RUN=1 ic_call thunderbird 161.0 en-US 2>&1); assert_eq "0" "$?" "dry-run explicit version works with NO_NETWORK=1"
+assert_not_contains "$(cat "$T/ic/log")" "fetch_sums" "offline dry-run fetches no sums"
+assert_eq "0" "$(find "$T/ic/tmp" -mindepth 1 | wc -l | tr -d ' ')" "offline dry-run creates no staging"
+ic_env
 OUT=$(DRY_RUN=1 ic_call thunderbird latest en-US 2>&1); assert_eq "0" "$?" "dry-run latest exits 0"
 assert_contains "$OUT" "thunderbird-161.0.tar.xz" "dry-run latest names the resolved archive"
 assert_not_contains "$(cat "$T/ic/log")" "fetch_sums" "dry-run latest fetches no sums"
 assert_fails "dry-run latest creates no target" test -e "$T/ic/inst/thunderbird"
 
+PATH=$OLD_PATH
+unset OLD_PATH
 rm -rf "$T6"
 unset T T6
 
