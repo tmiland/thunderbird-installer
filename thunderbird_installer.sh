@@ -169,6 +169,10 @@ latest_url() {
   printf '%s/?product=%s-latest&os=linux64&lang=%s\n' "$DOWNLOAD_REDIRECT" "$1" "$2"
 }
 
+release_dir() {
+  printf '%s/%s\n' "$DOWNLOAD_BASE_URL" "$1"
+}
+
 archive_dir() {
   printf '%s/%s/linux-x86_64/%s\n' "$DOWNLOAD_BASE_URL" "$1" "$2"
 }
@@ -280,7 +284,7 @@ fetch_sums() {
   need_net
   mkdir -p "$dest" || die "cannot create $dest"
   for name in SHA512SUMS SHA512SUMS.asc; do
-    curl -fsSL -o "$dest/$name" "$(archive_dir "$version" "$lang")/$name" ||
+    curl -fsSL -o "$dest/$name" "$(release_dir "$version")/$name" ||
       die "failed to download $name for version $version"
   done
 }
@@ -615,7 +619,7 @@ plan_install() {
   fi
   relpath=linux-x86_64/$lang/thunderbird-$version.tar.xz
   printf '# dry run: archive extension (.tar.xz assumed) is confirmed from SHA512SUMS at install time\n'
-  dir=$(archive_dir "$version" "$lang")
+  dir=$(release_dir "$version")
   run curl -fsSL -o "$staging/SHA512SUMS" "$dir/SHA512SUMS"
   run curl -fsSL -o "$staging/SHA512SUMS.asc" "$dir/SHA512SUMS.asc"
   install_prereqs "$channel" "$relpath"
@@ -841,7 +845,7 @@ check_http_200() {
 }
 
 check_metadata() {
-  local channel=$1 lang=en-US version dir keydir err
+  local channel=$1 lang=en-US version dir keydir err relpath
   CHANNEL_FAILURES=0
   if ! version=$(require_version "$channel" 2>&1); then
     check_fail "$channel version" "$version"
@@ -851,18 +855,26 @@ check_metadata() {
 
   check_http_200 "$channel latest url" "$(latest_url "$channel" "$lang")"
 
-  if err=$(resolve_latest "$channel" "$lang" 2>&1 && printf '\nRESOLVED=%s' "$RESOLVED_VERSION"); then
+  relpath=
+  if err=$(resolve_latest "$channel" "$lang" 2>&1 && printf '\nRESOLVED=%s|%s' "$RESOLVED_VERSION" "$RESOLVED_RELPATH"); then
     err=${err##*RESOLVED=}
+    relpath=${err#*|}
+    err=${err%%|*}
     if [[ $err == "$version" ]]; then
       check_ok "$channel redirect matches metadata"
     else
       check_fail "$channel redirect matches metadata" "redirect resolves to '$err', metadata says '$version'"
     fi
+    if [[ -n $relpath ]]; then
+      check_http_200 "$channel archive" "$(archive_url "$err" "$lang" "$relpath")"
+    else
+      check_fail "$channel archive" "redirect gave no archive path"
+    fi
   else
     check_fail "$channel redirect matches metadata" "$err"
   fi
 
-  dir=$(archive_dir "$version" "$lang")
+  dir=$(release_dir "$version")
   check_http_200 "$channel SHA512SUMS" "$dir/SHA512SUMS"
   check_http_200 "$channel SHA512SUMS.asc" "$dir/SHA512SUMS.asc"
 
