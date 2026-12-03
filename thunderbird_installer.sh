@@ -542,13 +542,52 @@ install_prereqs() {
   [[ $(distro_group) == Debian ]] ||
     die "unsupported distribution: automatic prerequisite installation only supports Debian-based systems"
   wanted=(menu debianutils gnupg)
-  [[ $relpath == *.tar.bz2 ]] && wanted+=(bzip2)
+  case $relpath in
+    *.tar.bz2) wanted+=(bzip2) ;;
+    *.tar.xz) wanted+=(xz-utils) ;;
+  esac
   for pkg in "${wanted[@]}"; do
     pkg_installed "$pkg" || missing+=("$pkg")
   done
   ((${#missing[@]} == 0)) && return 0
   run_root apt-get install -y "${missing[@]}" ||
     die "failed to install prerequisites: ${missing[*]}"
+}
+
+backup_path() {
+  if [[ -e $1 || -L $1 ]]; then
+    cp -a -- "$1" "$2" || die "cannot back up $1"
+  fi
+}
+
+restore_path() {
+  as_root rm -f -- "$2" || warn "rollback: cannot remove $2"
+  if [[ -e $1 || -L $1 ]]; then
+    as_root cp -a -- "$1" "$2" || warn "rollback: cannot restore $2"
+  fi
+}
+
+rollback_install() {
+  local target=$1 backup=$2 channel=$3
+  as_root rm -rf -- "$target" || warn "rollback: cannot remove $target"
+  if [[ -e $target.previous ]]; then
+    as_root mv -- "$target.previous" "$target" ||
+      die "rollback failed; the previous install is at $target.previous"
+  fi
+  restore_path "$backup/link" "$BIN_DIR/$channel"
+  restore_path "$backup/desktop" "$APPLICATIONS_DIR/$channel.desktop"
+}
+
+POST_SWAP_FAILED=
+
+post_swap_steps() {
+  local channel=$1 target=$2
+  if ((EUID == 0 || ${#SUDO[@]} > 0)); then
+    as_root chown -R root:root "$target" || { POST_SWAP_FAILED="setting ownership of $target"; return 1; }
+  fi
+  as_root ln -sfn "$target/thunderbird" "$BIN_DIR/$channel" ||
+    { POST_SWAP_FAILED="linking $BIN_DIR/$channel"; return 1; }
+  (install_desktop "$channel") || { POST_SWAP_FAILED="installing the desktop file"; return 1; }
 }
 
 STAGING_DIR=
@@ -624,13 +663,14 @@ install_channel() {
     die "extracted archive has no thunderbird/application.ini"
 
   as_root mkdir -p "$THUNDERBIRD_INSTALL_DIR" "$BIN_DIR" || die "cannot create install directories"
+  mkdir -p "$STAGING_DIR/backup" || die "cannot create backup directory"
+  backup_path "$BIN_DIR/$channel" "$STAGING_DIR/backup/link"
+  backup_path "$APPLICATIONS_DIR/$channel.desktop" "$STAGING_DIR/backup/desktop"
   swap_install "$unpacked/thunderbird" "$target"
-  if ((EUID == 0 || ${#SUDO[@]} > 0)); then
-    as_root chown -R root:root "$target" || die "cannot set ownership of $target (previous install kept at $target.previous)"
+  if ! post_swap_steps "$channel" "$target"; then
+    rollback_install "$target" "$STAGING_DIR/backup" "$channel"
+    die "$POST_SWAP_FAILED failed; the previous install state was restored"
   fi
-  as_root ln -sfn "$target/thunderbird" "$BIN_DIR/$channel" ||
-    die "cannot link $BIN_DIR/$channel (previous install kept at $target.previous)"
-  install_desktop "$channel"
   finalize_install "$target"
   cleanup_staging
   trap - EXIT INT TERM HUP

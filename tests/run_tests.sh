@@ -352,11 +352,17 @@ assert_eq "" "$(OS_RELEASE_FILE="$T/does-not-exist" distro_group)" "distro_group
 
 assert_fails "install_prereqs dies on unsupported distro" env OS_RELEASE_FILE="$T/os-fedora" bash -c 'source "$1"; install_prereqs thunderbird linux-x86_64/en-US/thunderbird-161.0.tar.xz' _ "$ROOT/thunderbird_installer.sh"
 out=$(OS_RELEASE_FILE="$T/os-debian" DRY_RUN=1 SUDO=(sudo) bash -c 'source "$1"; SUDO=(sudo); pkg_installed() { return 1; }; install_prereqs thunderbird linux-x86_64/en-US/thunderbird-128.0esr.tar.bz2' _ "$ROOT/thunderbird_installer.sh")
-assert_eq "+ sudo apt-get install -y menu debianutils gnupg bzip2" "$out" "install_prereqs plans apt incl. bzip2 for .bz2"
+assert_eq "+ sudo apt-get install -y menu debianutils gnupg bzip2" "$out" "install_prereqs plans apt incl. bzip2 and no xz-utils for .bz2"
 out=$(OS_RELEASE_FILE="$T/os-debian" DRY_RUN=1 bash -c 'source "$1"; SUDO=(sudo); pkg_installed() { return 1; }; install_prereqs thunderbird linux-x86_64/en-US/thunderbird-161.0.tar.xz' _ "$ROOT/thunderbird_installer.sh")
-assert_eq "+ sudo apt-get install -y menu debianutils gnupg" "$out" "install_prereqs omits bzip2 for .xz"
+assert_eq "+ sudo apt-get install -y menu debianutils gnupg xz-utils" "$out" "install_prereqs adds xz-utils and omits bzip2 for .xz"
 out=$(OS_RELEASE_FILE="$T/os-debian" DRY_RUN=1 bash -c 'source "$1"; SUDO=(sudo); pkg_installed() { [[ $1 != gnupg ]]; }; install_prereqs thunderbird linux-x86_64/en-US/thunderbird-161.0.tar.xz' _ "$ROOT/thunderbird_installer.sh")
 assert_eq "+ sudo apt-get install -y gnupg" "$out" "install_prereqs installs only missing packages"
+out=$(OS_RELEASE_FILE="$T/os-debian" DRY_RUN=1 bash -c 'source "$1"; SUDO=(sudo); pkg_installed() { [[ $1 != xz-utils ]]; }; install_prereqs thunderbird linux-x86_64/en-US/thunderbird-161.0.tar.xz' _ "$ROOT/thunderbird_installer.sh")
+assert_eq "+ sudo apt-get install -y xz-utils" "$out" "install_prereqs installs xz-utils when only it is missing"
+out=$(OS_RELEASE_FILE="$T/os-debian" DRY_RUN=1 bash -c 'source "$1"; SUDO=(sudo); pkg_installed() { [[ $1 != xz-utils ]]; }; install_prereqs thunderbird linux-x86_64/en-US/thunderbird-128.0esr.tar.bz2' _ "$ROOT/thunderbird_installer.sh")
+assert_eq "" "$out" "install_prereqs does not need xz-utils for .bz2"
+out=$(OS_RELEASE_FILE="$T/os-debian" DRY_RUN=1 bash -c 'source "$1"; SUDO=(sudo); pkg_installed() { [[ $1 != bzip2 ]]; }; install_prereqs thunderbird linux-x86_64/en-US/thunderbird-161.0.tar.xz' _ "$ROOT/thunderbird_installer.sh")
+assert_eq "" "$out" "install_prereqs does not need bzip2 for .xz"
 out=$(OS_RELEASE_FILE="$T/os-debian" DRY_RUN=1 bash -c 'source "$1"; SUDO=(sudo); pkg_installed() { return 0; }; install_prereqs thunderbird linux-x86_64/en-US/thunderbird-161.0.tar.xz' _ "$ROOT/thunderbird_installer.sh")
 assert_eq "" "$out" "install_prereqs does nothing when all present"
 assert_fails "install_prereqs dies when apt fails" env OS_RELEASE_FILE="$T/os-debian" bash -c 'source "$1"; SUDO=(false); pkg_installed() { return 1; }; install_prereqs thunderbird linux-x86_64/en-US/thunderbird-161.0.tar.xz' _ "$ROOT/thunderbird_installer.sh"
@@ -381,7 +387,15 @@ ic_call() {
     export TMPDIR="$T/ic/tmp" THUNDERBIRD_INSTALL_DIR="$T/ic/inst" BIN_DIR="$T/ic/bin" APPLICATIONS_DIR="$T/ic/apps"
     export NO_NETWORK=0 NO_VERIFY=1 SCRIPT_DIR="$ROOT"
     SUDO=(sudo_stub)
-    sudo_stub() { printf 'sudo %s\n' "$*" >>"$T/ic/log"; [[ $1 == chown ]] && return 0; "$@"; }
+    sudo_stub() {
+      printf 'sudo %s\n' "$*" >>"$T/ic/log"
+      [[ $1 == chown ]] && { [[ ${ICFAIL:-} == chown ]] && return 1; return 0; }
+      [[ $1 == ln && ${ICFAIL:-} == ln ]] && return 1
+      "$@"
+    }
+    if [[ ${ICFAIL:-} == desktop ]]; then
+      install_desktop() { printf 'partial\n' >"$APPLICATIONS_DIR/$1.desktop"; return 1; }
+    fi
     curl() {
       local out= prev= a
       for a in "$@"; do [[ $prev == -o ]] && out=$a; prev=$a; done
@@ -440,6 +454,40 @@ for bad in noini noexec; do
   assert_eq "keep" "$(cat "$T/ic/inst/thunderbird/marker")" "existing install untouched ($bad)"
   assert_eq "0" "$(find "$T/ic/tmp" -mindepth 1 | wc -l | tr -d ' ')" "staging removed ($bad)"
 done
+
+for failstep in chown ln desktop; do
+  ic_env
+  ICFAIL=$failstep ic_call thunderbird 161.0 en-US >"$T/ic/out" 2>&1; assert_eq "1" "$?" "first install: $failstep failure aborts"
+  assert_fails "first install ($failstep): no target left" test -e "$T/ic/inst/thunderbird"
+  assert_fails "first install ($failstep): no previous left" test -e "$T/ic/inst/thunderbird.previous"
+  assert_fails "first install ($failstep): no symlink left" test -L "$T/ic/bin/thunderbird"
+  assert_fails "first install ($failstep): no desktop file left" test -e "$T/ic/apps/thunderbird.desktop"
+  assert_eq "0" "$(find "$T/ic/tmp" -mindepth 1 | wc -l | tr -d ' ')" "first install ($failstep): staging removed"
+  assert_contains "$(cat "$T/ic/out")" "restored" "first install ($failstep): error says state was restored"
+
+  ic_env; mkdir -p "$T/ic/inst/thunderbird" "$T/ic/oldlink"; echo keep >"$T/ic/inst/thunderbird/marker"
+  ln -s "$T/ic/oldlink" "$T/ic/bin/thunderbird"; printf 'olddesktop\n' >"$T/ic/apps/thunderbird.desktop"
+  ICFAIL=$failstep ic_call thunderbird 161.0 en-US >"$T/ic/out" 2>&1; assert_eq "1" "$?" "upgrade: $failstep failure aborts"
+  assert_eq "keep" "$(cat "$T/ic/inst/thunderbird/marker")" "upgrade ($failstep): old tree restored"
+  assert_fails "upgrade ($failstep): new tree gone" test -e "$T/ic/inst/thunderbird/application.ini"
+  assert_fails "upgrade ($failstep): no previous residue" test -e "$T/ic/inst/thunderbird.previous"
+  assert_eq "$T/ic/oldlink" "$(readlink "$T/ic/bin/thunderbird")" "upgrade ($failstep): old symlink restored"
+  assert_eq "olddesktop" "$(cat "$T/ic/apps/thunderbird.desktop")" "upgrade ($failstep): old desktop file restored"
+  assert_eq "0" "$(find "$T/ic/tmp" -mindepth 1 | wc -l | tr -d ' ')" "upgrade ($failstep): staging removed"
+done
+ic_env; mkdir -p "$T/ic/inst/thunderbird"; echo keep >"$T/ic/inst/thunderbird/marker"
+ICFAIL=ln ic_call thunderbird 161.0 en-US >"$T/ic/out" 2>&1
+assert_contains "$(cat "$T/ic/out")" "linking" "rollback error names the failed step (symlink)"
+ic_env
+ICFAIL=chown ic_call thunderbird 161.0 en-US >"$T/ic/out" 2>&1
+assert_contains "$(cat "$T/ic/out")" "ownership" "rollback error names the failed step (chown)"
+ic_env
+ICFAIL=desktop ic_call thunderbird 161.0 en-US >"$T/ic/out" 2>&1
+assert_contains "$(cat "$T/ic/out")" "desktop file" "rollback error names the failed step (desktop)"
+ic_env; mkdir -p "$T/ic/inst/thunderbird"; echo keep >"$T/ic/inst/thunderbird/marker"
+ic_call thunderbird 161.0 en-US >/dev/null 2>&1; assert_eq "0" "$?" "upgrade after rollback tests still succeeds"
+assert_fails "success leaves no previous residue" test -e "$T/ic/inst/thunderbird.previous"
+assert_eq "0" "$([[ -x $T/ic/inst/thunderbird/thunderbird ]]; echo $?)" "success installs new tree"
 
 ic_env
 ARCH=aarch64 ic_call thunderbird 161.0 en-US >/dev/null 2>&1; assert_eq "1" "$?" "install_channel refuses non-x86_64"
