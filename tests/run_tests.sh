@@ -694,5 +694,106 @@ HOME=$OLD8_HOME
 rm -rf "$T8"
 unset T8 OLD8_HOME archive
 
+# --- Task 9: parse_args and main dispatch ---
+OLD9_DRY=$DRY_RUN OLD9_NV=$NO_VERIFY
+parse_args -u -e; assert_eq "thunderbird-esr" "$CHANNEL" "-u -e targets esr"
+assert_eq "uninstall" "$ACTION" "-u -e action is uninstall"
+parse_args -e -u; assert_eq "thunderbird-esr" "$CHANNEL" "-e -u targets esr"
+assert_eq "uninstall" "$ACTION" "-e -u action is uninstall"
+parse_args -l; assert_eq "install" "$ACTION" "-l installs"
+assert_eq "thunderbird" "$CHANNEL" "-l channel"
+assert_eq "" "$REQUESTED_VERSION" "-l without version leaves it empty"
+parse_args -l 161.0; assert_eq "161.0" "$REQUESTED_VERSION" "-l takes a version"
+parse_args --thunderbird 161.0 --lang de; assert_eq "de" "$LANG_CODE" "--lang is recorded"
+parse_args -e 153.8.0esr; assert_eq "thunderbird-esr" "$CHANNEL" "-e takes an esr version"
+parse_args -b 162.0b3; assert_eq "thunderbird-beta" "$CHANNEL" "-b takes a beta version"
+parse_args --beta; assert_eq "thunderbird-beta" "$CHANNEL" "--beta channel"
+parse_args --esr; assert_eq "thunderbird-esr" "$CHANNEL" "--esr channel"
+parse_args -l -l 161.0; assert_eq "161.0" "$REQUESTED_VERSION" "repeating a channel flag is allowed"
+parse_args -l 161.0 --lang de --no-verify; assert_eq "1" "$NO_VERIFY" "--no-verify with install"; NO_VERIFY=$OLD9_NV
+parse_args -rl 153.8.0esr; assert_eq "thunderbird-esr" "$CHANNEL" "-rl infers esr"
+assert_eq "install" "$ACTION" "-rl is an install"
+parse_args -rl 162.0b3; assert_eq "thunderbird-beta" "$CHANNEL" "-rl infers beta"
+parse_args --release 161.0; assert_eq "thunderbird" "$CHANNEL" "-rl infers stable"
+parse_args -e -rl 153.8.0esr; assert_eq "thunderbird-esr" "$CHANNEL" "-rl agrees with an explicit channel"
+assert_fails "-rl mismatched channel" parse_args -l -rl 153.8.0esr
+assert_fails "-rl invalid version" parse_args -rl banana
+assert_fails "-rl menu without a tty" parse_args -rl </dev/null
+assert_fails "-rl menu clashes with -e" parse_args -e -rl </dev/null
+assert_fails "-u without channel" parse_args -u
+assert_fails "-u with a version" parse_args -u -l 161.0
+assert_fails "-u with --lang" parse_args -u -l --lang de
+assert_fails "-u with --no-verify" parse_args -u -l --no-verify
+assert_fails "two channels" parse_args -l -e
+assert_fails "two actions" parse_args -l --check
+assert_fails "two actions: -u -bp" parse_args -u -l -bp
+assert_fails "--check with --version" parse_args --check --version
+assert_fails "-h with an install" parse_args -h -l
+assert_fails "--version with an install" parse_args --version -e
+assert_fails "--lang invalid" parse_args -l --lang si
+assert_fails "--lang without a value" parse_args -l --lang
+assert_fails "--lang swallowing a flag" parse_args -l --lang --dry-run
+assert_fails "--lang without install" parse_args --check --lang de
+assert_fails "--no-verify without install" parse_args --check --no-verify
+assert_fails "version not matching channel" parse_args -l 153.8.0esr
+assert_fails "esr rejects a stable version" parse_args -e 161.0
+assert_fails "extra positional" parse_args -l 161.0 extra
+assert_fails "positional alone" parse_args 161.0
+assert_fails "unknown option" parse_args --nope
+assert_fails "no args" parse_args
+assert_fails "only --dry-run" parse_args --dry-run
+assert_fails "-bp with a channel" parse_args -bp -l
+assert_fails "-bp with --lang" parse_args -bp --lang de
+DRY_RUN=0
+parse_args --dry-run -l --lang en-US; assert_eq "1" "$DRY_RUN" "dry-run flag"; DRY_RUN=0
+parse_args -l --lang en-US --dry-run; assert_eq "1" "$DRY_RUN" "dry-run flag after the action"; DRY_RUN=0
+parse_args -u -e --dry-run; assert_eq "1" "$DRY_RUN" "dry-run with uninstall"; DRY_RUN=0
+parse_args -bp --dry-run; assert_eq "backup" "$ACTION" "-bp action"; assert_eq "1" "$DRY_RUN" "dry-run with backup"; DRY_RUN=0
+parse_args -bp; assert_eq "" "$BACKUP_DEST" "-bp without dest"
+parse_args -bp /tmp/x --dry-run; assert_eq "/tmp/x" "$BACKUP_DEST" "-bp takes a destination"; DRY_RUN=0
+parse_args --dry-run -bp; assert_eq "" "$BACKUP_DEST" "-bp does not eat a flag"; DRY_RUN=0
+parse_args --check; assert_eq "check" "$ACTION" "check action"
+parse_args -h; assert_eq "help" "$ACTION" "help action"
+parse_args --version; assert_eq "version" "$ACTION" "version action"
+parse_args -l 161.0; assert_eq "" "$LANG_CODE" "parse_args resets LANG_CODE"
+DRY_RUN=$OLD9_DRY NO_VERIFY=$OLD9_NV
+assert_eq "" "$( (parse_args -l 161.0) 2>&1)" "parse_args prints nothing on success"
+
+# main dispatch with stubbed actions
+m9() { (
+  install_channel() { printf 'install %s|%s|%s\n' "$@"; }
+  uninstall_channel() { printf 'uninstall %s\n' "$@"; }
+  backup_profile() { printf 'backup %s\n' "${1:-<default>}"; }
+  main "$@"
+) 2>&1 </dev/null; }
+assert_eq "uninstall thunderbird-esr" "$(m9 -u -e)" "main -u -e"
+assert_eq "uninstall thunderbird-esr" "$(m9 -e -u)" "main -e -u"
+assert_eq "install thunderbird|161.0|en-US" "$(m9 -l 161.0)" "main install explicit version, default locale"
+assert_eq "install thunderbird|161.0|de" "$(m9 --lang de -l 161.0)" "main install honours --lang"
+assert_eq "install thunderbird-esr|153.8.0esr|en-US" "$(m9 -rl 153.8.0esr)" "main -rl infers channel"
+assert_eq "backup <default>" "$(m9 -bp)" "main backup default dest"
+assert_eq "backup /tmp/zz" "$(m9 -bp /tmp/zz)" "main backup dest"
+out=$(m9 -l --lang en-US); assert_contains "$out" "install thunderbird|latest|en-US" "main -l installs latest"
+assert_eq "1.1.0" "$(m9 --version)" "main --version"
+assert_contains "$(m9 -h)" "Usage:" "main -h prints usage"
+assert_fails "main --check is not implemented" bash -c 'source "$1"; unset -f check_upstream; main --check' _ "$ROOT/thunderbird_installer.sh"
+out=$(m9 -l 161.0 -u 2>&1); assert_contains "$out" "Usage:" "usage printed on a conflicting action"
+assert_not_contains "$out" "install thunderbird" "conflict runs nothing"
+out=$(m9 -u -l 161.0 2>&1 | grep -c '^uninstall' || true); assert_eq "0" "$out" "uninstall with a version runs nothing"
+
+# real script, offline
+T9=$(mktemp -d "${TMPDIR:-/tmp}/t9.XXXXXX")
+mkdir -p "$T9/opt/thunderbird-esr" "$T9/bin" "$T9/apps" "$T9/opt/thunderbird"
+out=$(THUNDERBIRD_INSTALL_DIR="$T9/opt" BIN_DIR="$T9/bin" APPLICATIONS_DIR="$T9/apps" run_script --dry-run -u -e 2>&1 </dev/null); assert_eq "0" "$?" "script --dry-run -u -e exits 0"
+assert_contains "$out" "thunderbird-esr" "dry-run uninstall names esr"
+assert_eq "yes" "$([[ -d $T9/opt/thunderbird-esr && -d $T9/opt/thunderbird ]] && echo yes)" "dry-run uninstall removes nothing"
+(THUNDERBIRD_INSTALL_DIR="$T9/opt" BIN_DIR="$T9/bin" APPLICATIONS_DIR="$T9/apps"; SUDO=(); main -e -u) >/dev/null 2>&1 </dev/null
+assert_eq "yes" "$([[ ! -e $T9/opt/thunderbird-esr && -d $T9/opt/thunderbird ]] && echo yes)" "-e -u removes only esr"
+run_script --check >/dev/null 2>&1 </dev/null; assert_eq "1" "$?" "script --check exits 1 until implemented"
+run_script -l 161.0 --check >/dev/null 2>&1 </dev/null; assert_eq "1" "$?" "script rejects -l --check"
+run_script -u >/dev/null 2>&1 </dev/null; assert_eq "1" "$?" "script rejects -u without channel"
+rm -rf "$T9"
+unset T9 OLD9_DRY OLD9_NV
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]
