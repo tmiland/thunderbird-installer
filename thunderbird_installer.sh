@@ -699,6 +699,37 @@ install_channel() {
   trap - EXIT INT TERM HUP
 }
 
+valid_channel() {
+  case $1 in
+    thunderbird | thunderbird-esr | thunderbird-beta) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+uninstall_channel() {
+  local channel=$1 path failed=0
+  valid_channel "$channel" || die "unknown channel: ${channel:-<empty>}"
+  for path in \
+    "$BIN_DIR/$channel" \
+    "$APPLICATIONS_DIR/$channel.desktop" \
+    "$THUNDERBIRD_INSTALL_DIR/$channel" \
+    "$THUNDERBIRD_INSTALL_DIR/$channel.previous"; do
+    if [[ $DRY_RUN == 1 ]]; then
+      run_root rm -rf -- "$path"
+    elif [[ -e $path || -L $path ]]; then
+      if as_root rm -rf -- "$path"; then
+        printf 'removed %s\n' "$path"
+      else
+        warn "cannot remove $path"
+        failed=1
+      fi
+    else
+      printf 'not installed %s\n' "$path"
+    fi
+  done
+  ((failed == 0)) || die "uninstall of $channel incomplete"
+}
+
 usage() {
   cat <<EOF
 Usage: $SCRIPT_FILENAME [options]
