@@ -862,7 +862,7 @@ set_channel() {
 }
 
 parse_args() {
-  ACTION='' CHANNEL='' REQUESTED_VERSION='' LANG_CODE='' BACKUP_DEST='' PICK_VERSION=0
+  ACTION='' CHANNEL='' REQUESTED_VERSION='' LANG_CODE='' BACKUP_DEST='' PICK_VERSION=0 NO_VERIFY=0
   local arg value menu=0 lang_given=0 no_verify_given=0
   (($# > 0)) || usage_error "no arguments given"
   while (($# > 0)); do
@@ -941,17 +941,19 @@ parse_args() {
       fi
       ;;
     uninstall)
-      [[ -n $CHANNEL ]] || usage_error "--uninstall requires a channel option (-l, -e, -b or -rl)"
+      [[ -n $CHANNEL ]] || usage_error "--uninstall requires a channel option (-l, -e or -b)"
+      ((menu == 0)) || usage_error "--uninstall requires -l, -e or -b"
       [[ -z $REQUESTED_VERSION ]] || usage_error "--uninstall does not take a version"
       ;;
     *)
       [[ -z $CHANNEL && -z $REQUESTED_VERSION ]] || usage_error "$ACTION cannot be combined with a channel option"
+      ((menu == 0)) || usage_error "$ACTION cannot be combined with a channel option"
       ;;
   esac
 }
 
 main() {
-  local version lang
+  local version lang latest
   parse_args "$@"
   case $ACTION in
     help)
@@ -984,7 +986,8 @@ main() {
           version=$(choose_version "$CHANNEL") || exit 1
         else
           [[ -n $VERSIONS_JSON ]] || load_versions
-          printf 'Latest %s version: %s\n' "$CHANNEL" "$(require_version "$CHANNEL")" >&2
+          latest=$(require_version "$CHANNEL") || exit 1
+          printf 'Latest %s version: %s\n' "$CHANNEL" "$latest" >&2
           version=latest
         fi
       fi
