@@ -580,8 +580,11 @@ OUT=$(ICNET=1 DRY_RUN=1 ic_call thunderbird 161.0 en-US 2>&1); assert_eq "0" "$?
 assert_not_contains "$(cat "$T/ic/log")" "fetch_sums" "offline dry-run fetches no sums"
 assert_eq "0" "$(find "$T/ic/tmp" -mindepth 1 | wc -l | tr -d ' ')" "offline dry-run creates no staging"
 ic_env
-OUT=$(DRY_RUN=1 ic_call thunderbird latest en-US 2>&1); assert_eq "0" "$?" "dry-run latest exits 0"
-assert_contains "$OUT" "thunderbird-161.0.tar.xz" "dry-run latest names the resolved archive"
+OUT=$(ICNET=1 VERSIONS_FILE="$ROOT/tests/fixtures/thunderbird_versions.json" DRY_RUN=1 ic_call thunderbird latest en-US 2>&1); assert_eq "0" "$?" "dry-run latest exits 0 offline"
+assert_contains "$OUT" "thunderbird-161.0.tar.xz" "dry-run latest names the archive from the JSON version"
+assert_contains "$OUT" "product=thunderbird-latest&os=linux64&lang=en-US" "dry-run latest prints the latest URL"
+assert_not_contains "$(cat "$T/ic/log")" "resolve_latest" "dry-run latest does not resolve the redirect"
+assert_not_contains "$(cat "$T/ic/log")" "http_status" "dry-run latest makes no HEAD request"
 assert_not_contains "$(cat "$T/ic/log")" "fetch_sums" "dry-run latest fetches no sums"
 assert_fails "dry-run latest creates no target" test -e "$T/ic/inst/thunderbird"
 
@@ -795,7 +798,7 @@ assert_eq "backup /tmp/zz" "$(m9 -bp /tmp/zz)" "main backup dest"
 out=$(m9 -l --lang en-US); assert_contains "$out" "install thunderbird|latest|en-US" "main -l installs latest"
 assert_eq "1.1.0" "$(m9 --version)" "main --version"
 assert_contains "$(m9 -h)" "Usage:" "main -h prints usage"
-assert_fails "main --check is not implemented" bash -c 'source "$1"; unset -f check_upstream; main --check' _ "$ROOT/thunderbird_installer.sh"
+assert_eq "check" "$( (check_upstream() { echo check; }; main --check) 2>&1)" "main --check dispatches to check_upstream"
 out=$( (VERSIONS_JSON='{"x":"y"}'; m9 -l --lang en-US) 2>&1); assert_eq "1" "$(printf '%s\n' "$out" | grep -c '^Error:')" "metadata failure reports exactly one error"
 assert_not_contains "$out" "install thunderbird" "metadata failure stops before installing"
 assert_eq "1" "$(NO_VERIFY=1 bash -c 'source "$1"; install_channel() { printf "%s" "$NO_VERIFY"; }; main -l 161.0' _ "$ROOT/thunderbird_installer.sh" </dev/null 2>&1 | grep -c '^0$')" "main resets inherited NO_VERIFY before install"
@@ -811,11 +814,65 @@ assert_contains "$out" "thunderbird-esr" "dry-run uninstall names esr"
 assert_eq "yes" "$([[ -d $T9/opt/thunderbird-esr && -d $T9/opt/thunderbird ]] && echo yes)" "dry-run uninstall removes nothing"
 (THUNDERBIRD_INSTALL_DIR="$T9/opt" BIN_DIR="$T9/bin" APPLICATIONS_DIR="$T9/apps"; SUDO=(); main -e -u) >/dev/null 2>&1 </dev/null
 assert_eq "yes" "$([[ ! -e $T9/opt/thunderbird-esr && -d $T9/opt/thunderbird ]] && echo yes)" "-e -u removes only esr"
-run_script --check >/dev/null 2>&1 </dev/null; assert_eq "1" "$?" "script --check exits 1 until implemented"
+run_script --check >/dev/null 2>&1 </dev/null; assert_eq "1" "$?" "script --check exits 1 offline"
 run_script -l 161.0 --check >/dev/null 2>&1 </dev/null; assert_eq "1" "$?" "script rejects -l --check"
 run_script -u >/dev/null 2>&1 </dev/null; assert_eq "1" "$?" "script rejects -u without channel"
 rm -rf "$T9"
 unset T9 OLD9_DRY OLD9_NV
+
+# --- Task 10: --check, --dry-run and offline guarantees ---
+export VERSIONS_FILE="$ROOT/tests/fixtures/thunderbird_versions.json"
+T10=$(mktemp -d "${TMPDIR:-/tmp}/t10.XXXXXX")
+c10() { (
+  http_status() { printf '%s' "${C10_HTTP:-200}"; }
+  fetch_key() { :; }
+  verify_key_pin() { :; }
+  resolve_latest() {
+    RESOLVED_VERSION=${C10_REDIRECT:-$(channel_version "$1")}
+    RESOLVED_RELPATH=linux-x86_64/$2/thunderbird-$RESOLVED_VERSION.tar.xz
+  }
+  check_upstream
+); }
+out=$(c10 2>&1); assert_eq "0" "$?" "check passes when metadata and URLs agree"
+assert_contains "$out" "ok " "check prints ok lines"
+assert_not_contains "$out" "FAIL" "passing check prints no FAIL"
+out=$(C10_HTTP=404 c10 2>&1); assert_eq "1" "$?" "check fails on 404"
+assert_contains "$out" "FAIL" "404 check prints a FAIL line"
+out=$(C10_REDIRECT=160.0 c10 2>&1); assert_eq "1" "$?" "check fails when redirect disagrees with JSON"
+assert_contains "$out" "160.0" "redirect mismatch names the redirect version"
+out=$(VERSIONS_FILE="$T10/none.json" VERSIONS_JSON='' c10 2>&1); assert_eq "1" "$?" "check fails when metadata cannot be loaded"
+out=$( (resolve_latest() { die "bad redirect"; }; http_status() { printf 200; }; fetch_key() { :; }; verify_key_pin() { :; }; check_upstream) 2>&1); assert_eq "1" "$?" "check survives and fails when resolve_latest dies"
+assert_contains "$out" "bad redirect" "resolve_latest failure reason is reported"
+out=$( (fetch_key() { die "keyserver down"; }; http_status() { printf 200; }; verify_key_pin() { :; }; resolve_latest() { RESOLVED_VERSION=$(channel_version "$1"); }; check_upstream) 2>&1); assert_eq "1" "$?" "check fails when the key fetch fails"
+assert_contains "$out" "keyserver down" "key fetch failure reason is reported"
+out=$( (verify_key_pin() { die "fingerprint mismatch"; }; http_status() { printf 200; }; fetch_key() { :; }; resolve_latest() { RESOLVED_VERSION=$(channel_version "$1"); }; check_upstream) 2>&1); assert_eq "1" "$?" "check fails when the key pin fails"
+out=$( (VERSIONS_JSON='{"LATEST_THUNDERBIRD_VERSION":"banana"}'; load_versions() { :; }; http_status() { printf 200; }; fetch_key() { :; }; verify_key_pin() { :; }; resolve_latest() { :; }; check_upstream) 2>&1); assert_eq "1" "$?" "check fails on an invalid JSON version"
+out=$( (http_status() { printf '%s\n' "$1" >>"$T10/c10-urls"; printf 200; }; fetch_key() { :; }; verify_key_pin() { :; }; resolve_latest() { RESOLVED_VERSION=$(channel_version "$1"); }; check_upstream) 2>&1)
+assert_contains "$(cat "$T10/c10-urls")" "product=thunderbird-esr-latest&os=linux64&lang=en-US" "check HEADs the esr latest URL"
+assert_contains "$(cat "$T10/c10-urls")" "/releases/153.8.0esr/linux-x86_64/en-US/SHA512SUMS.asc" "check HEADs SHA512SUMS.asc for the JSON version"
+assert_contains "$(cat "$T10/c10-urls")" "/releases/162.0b3/linux-x86_64/en-US/SHA512SUMS" "check HEADs SHA512SUMS for beta"
+rm -f "$T10/c10-urls"
+
+out=$(env NO_NETWORK=1 VERSIONS_FILE="$VERSIONS_FILE" bash "$ROOT/thunderbird_installer.sh" --check 2>&1 </dev/null); assert_eq "1" "$?" "script --check offline exits 1"
+assert_contains "$out" "network access is required" "script --check offline reports network disabled"
+assert_not_contains "$out" "curl:" "script --check offline shows no curl error"
+out=$(env NO_NETWORK=1 VERSIONS_FILE="$VERSIONS_FILE" bash "$ROOT/thunderbird_installer.sh" --help); assert_contains "$out" "--check" "usage documents --check"
+
+printf 'ID=debian\n' >"$T10/os-debian"
+d10() { env NO_NETWORK=1 VERSIONS_FILE="$VERSIONS_FILE" ARCH=x86_64 OS_RELEASE_FILE="$T10/os-debian" THUNDERBIRD_INSTALL_DIR="$T10/opt" BIN_DIR="$T10/bin" APPLICATIONS_DIR="$T10/apps" TMPDIR="$T10" bash "$ROOT/thunderbird_installer.sh" "$@" 2>&1 </dev/null; }
+out=$(d10 --dry-run -l --lang en-US); assert_eq "0" "$?" "script --dry-run -l offline exits 0"
+assert_contains "$out" "download.mozilla.org/?product=thunderbird-latest" "latest dry run prints the product URL"
+assert_contains "$out" "161.0" "latest dry run prints the JSON version"
+assert_not_contains "$out" "curl:" "latest dry run shows no curl error"
+out=$(d10 --dry-run -rl 128.11.1esr --lang fr); assert_eq "0" "$?" "script --dry-run -rl esr offline exits 0"
+assert_contains "$out" "releases/128.11.1esr/linux-x86_64/fr/SHA512SUMS" "explicit dry run prints the archive directory"
+assert_fails "dry run creates no install dir" test -e "$T10/opt"
+assert_fails "dry run creates no bin dir" test -e "$T10/bin"
+assert_fails "dry run creates no applications dir" test -e "$T10/apps"
+assert_eq "0" "$(find "$T10" -mindepth 1 -maxdepth 1 -name 'thunderbird-installer.*' | wc -l | tr -d ' ')" "dry run leaves no staging"
+rm -rf "$T10"
+unset T10
+unset VERSIONS_FILE
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]

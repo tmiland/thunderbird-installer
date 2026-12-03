@@ -609,13 +609,12 @@ plan_install() {
   staging=${TMPDIR:-/tmp}/thunderbird-installer.XXXXXXXX
   target=$THUNDERBIRD_INSTALL_DIR/$channel
   if [[ $version == latest ]]; then
-    resolve_latest "$channel" "$lang"
-    version=$RESOLVED_VERSION
-    relpath=$RESOLVED_RELPATH
-  else
-    relpath=linux-x86_64/$lang/thunderbird-$version.tar.xz
-    printf '# dry run: archive extension (.tar.xz assumed) is confirmed from SHA512SUMS at install time\n'
+    version=$(require_version "$channel") || exit 1
+    printf '# dry run: latest %s resolves via %s (metadata version %s; the redirect is not queried)\n' \
+      "$channel" "$(latest_url "$channel" "$lang")" "$version"
   fi
+  relpath=linux-x86_64/$lang/thunderbird-$version.tar.xz
+  printf '# dry run: archive extension (.tar.xz assumed) is confirmed from SHA512SUMS at install time\n'
   dir=$(archive_dir "$version" "$lang")
   run curl -fsSL -o "$staging/SHA512SUMS" "$dir/SHA512SUMS"
   run curl -fsSL -o "$staging/SHA512SUMS.asc" "$dir/SHA512SUMS.asc"
@@ -815,6 +814,90 @@ backup_profile() {
   printf 'Profile %s backed up to %s\n' "$PROFILE_ID" "$archive"
 }
 
+CHECK_FAILURES=0
+
+check_ok() {
+  printf 'ok %s\n' "$1"
+}
+
+check_fail() {
+  CHECK_FAILURES=$((CHECK_FAILURES + 1))
+  CHANNEL_FAILURES=$((CHANNEL_FAILURES + 1))
+  printf 'FAIL %s: %s\n' "$1" "$2"
+}
+
+check_http_200() {
+  local label=$1 url=$2 status
+  status=$(http_status "$url" 2>&1)
+  if [[ ${NO_NETWORK:-0} == 1 && $status == *"network access is required"* ]]; then
+    printf '%s\n' "$status" >&2
+    exit 1
+  fi
+  if [[ $status == 200 ]]; then
+    check_ok "$label"
+  else
+    check_fail "$label" "expected HTTP 200, got ${status:-no response} for $url"
+  fi
+}
+
+check_metadata() {
+  local channel=$1 lang=en-US version dir keydir err
+  CHANNEL_FAILURES=0
+  if ! version=$(require_version "$channel" 2>&1); then
+    check_fail "$channel version" "$version"
+    return 1
+  fi
+  check_ok "$channel version $version"
+
+  check_http_200 "$channel latest url" "$(latest_url "$channel" "$lang")"
+
+  if err=$(resolve_latest "$channel" "$lang" 2>&1 && printf '\nRESOLVED=%s' "$RESOLVED_VERSION"); then
+    err=${err##*RESOLVED=}
+    if [[ $err == "$version" ]]; then
+      check_ok "$channel redirect matches metadata"
+    else
+      check_fail "$channel redirect matches metadata" "redirect resolves to '$err', metadata says '$version'"
+    fi
+  else
+    check_fail "$channel redirect matches metadata" "$err"
+  fi
+
+  dir=$(archive_dir "$version" "$lang")
+  check_http_200 "$channel SHA512SUMS" "$dir/SHA512SUMS"
+  check_http_200 "$channel SHA512SUMS.asc" "$dir/SHA512SUMS.asc"
+
+  if keydir=$(mktemp -d); then
+    if err=$(fetch_key "$keydir/mozilla-releases.asc" 2>&1); then
+      check_ok "$channel signing key fetch"
+      if err=$(verify_key_pin "$keydir/mozilla-releases.asc" 2>&1); then
+        check_ok "$channel signing key pin"
+      else
+        check_fail "$channel signing key pin" "$err"
+      fi
+    else
+      check_fail "$channel signing key fetch" "$err"
+    fi
+    rm -rf -- "$keydir"
+  else
+    check_fail "$channel signing key" "cannot create a temporary directory"
+  fi
+  ((CHANNEL_FAILURES == 0))
+}
+
+check_upstream() {
+  local channel
+  CHECK_FAILURES=0
+  load_versions
+  for channel in thunderbird thunderbird-esr thunderbird-beta; do
+    check_metadata "$channel" || true
+  done
+  if ((CHECK_FAILURES > 0)); then
+    printf '%d check(s) failed\n' "$CHECK_FAILURES"
+    return 1
+  fi
+  printf 'all checks passed\n'
+}
+
 usage() {
   cat <<EOF
 Usage: $SCRIPT_FILENAME [options]
@@ -833,8 +916,10 @@ Options:
                               Back up the Thunderbird profile
       --lang <code>           Locale to install (default: en-US)
       --dry-run               Show what would be done without changing anything
+                              (reads version metadata only; no downloads)
       --no-verify             Skip download verification
-      --check                 Check for the latest version and exit
+      --check                 Check upstream metadata, download URLs and the
+                              signing key, then exit (needs network, no root)
 EOF
 }
 
@@ -965,7 +1050,6 @@ main() {
       return 0
       ;;
     check)
-      declare -F check_upstream >/dev/null || die "check is not implemented yet"
       check_upstream
       ;;
     uninstall)
