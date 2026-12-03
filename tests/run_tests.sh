@@ -50,5 +50,29 @@ assert_eq "https://download.mozilla.org" "${DOWNLOAD_REDIRECT:-}" "DOWNLOAD_REDI
 assert_eq "https://download-installer.cdn.mozilla.net/pub/thunderbird/releases" "${DOWNLOAD_BASE_URL:-}" "DOWNLOAD_BASE_URL default"
 assert_fails "die exits non-zero" die "boom"
 
+VERSIONS_JSON=$(cat "$ROOT/tests/fixtures/thunderbird_versions.json")
+assert_eq "161.0" "$(channel_version thunderbird)" "stable version from JSON"
+assert_eq "153.8.0esr" "$(channel_version thunderbird-esr)" "esr version from JSON"
+assert_eq "162.0b3" "$(channel_version thunderbird-beta)" "beta version from JSON"
+assert_eq "" "$(json_string "$VERSIONS_JSON" THUNDERBIRD_ESR_NEXT)" "empty JSON value"
+assert_eq "" "$(json_string "$VERSIONS_JSON" MISSING_KEY)" "missing JSON key"
+assert_fails "unknown channel dies" channel_version nightly
+assert_fails "stable rejects esr suffix" valid_version thunderbird 153.8.0esr
+assert_fails "esr rejects plain" valid_version thunderbird-esr 153.8.0
+assert_fails "beta rejects plain" valid_version thunderbird-beta 162.0
+valid_version thunderbird 161.0; assert_eq "0" "$?" "stable accepts plain"
+valid_version thunderbird-esr 153.8.0esr; assert_eq "0" "$?" "esr accepts esr"
+valid_version thunderbird-beta 162.0b3; assert_eq "0" "$?" "beta accepts b-number"
+VERSIONS_JSON='{"THUNDERBIRD_ESR": ""}'
+assert_fails "empty channel version aborts" require_version thunderbird-esr
+VERSIONS_JSON=$(cat "$ROOT/tests/fixtures/thunderbird_versions.json")
+assert_eq "153.8.0esr" "$(require_version thunderbird-esr)" "require_version returns esr"
+assert_fails "need_net dies offline" need_net
+VERSIONS_JSON=""
+assert_fails "load_versions offline without fixture dies" load_versions
+assert_fails "require_version offline without fixture dies" require_version thunderbird
+VERSIONS_JSON=$(VERSIONS_FILE="$ROOT/tests/fixtures/thunderbird_versions.json" bash -c 'source "$1"; load_versions; printf "%s" "$VERSIONS_JSON"' _ "$ROOT/thunderbird_installer.sh")
+assert_contains "$VERSIONS_JSON" "162.0b3" "load_versions reads VERSIONS_FILE"
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]
