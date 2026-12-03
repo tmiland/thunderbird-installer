@@ -730,6 +730,91 @@ uninstall_channel() {
   ((failed == 0)) || die "uninstall of $channel incomplete"
 }
 
+backup_name() {
+  printf '%s-%s.tar.gz\n' "$(basename -- "$1")" "$(date +%Y-%m-%d_%H%M)"
+}
+
+read_profile() {
+  local ini=$1 line section= key value choice i
+  local -A names=() paths=() rels=()
+  local -a order=()
+  [[ -r $ini ]] || return 1
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%$'\r'}
+    if [[ $line =~ ^\[Profile([0-9]+)\]$ ]]; then
+      section=${BASH_REMATCH[1]}
+      order+=("$section")
+      continue
+    elif [[ $line == \[* ]]; then
+      section=
+      continue
+    fi
+    [[ -n $section && $line == *=* ]] || continue
+    key=${line%%=*}
+    value=${line#*=}
+    case "$key" in
+      Name) names[$section]=$value ;;
+      Path) paths[$section]=$value ;;
+      IsRelative) rels[$section]=$value ;;
+    esac
+  done <"$ini"
+
+  ((${#order[@]} > 0)) || return 1
+  choice=${order[0]}
+  if ((${#order[@]} > 1)); then
+    {
+      printf 'Available profiles:\n'
+      for i in "${order[@]}"; do
+        printf '  %s) %s (%s)\n' "$i" "${names[$i]:-unnamed}" "${paths[$i]:-?}"
+      done
+      printf 'Profile number: '
+    } >&2
+    read -r choice || choice=
+    [[ $choice =~ ^[0-9]+$ ]] || return 1
+  fi
+  [[ -n ${paths[$choice]:-} ]] || return 1
+
+  if [[ ${rels[$choice]:-0} == 1 ]]; then
+    PROFILE_PATH=$(dirname -- "$ini")/${paths[$choice]}
+  else
+    PROFILE_PATH=${paths[$choice]}
+  fi
+  PROFILE_ID=$(basename -- "$PROFILE_PATH")
+}
+
+backup_profile() {
+  local dest=${1:-$HOME/.thunderbird-backup}
+  local tb_dir=$HOME/.thunderbird
+  local ini=$tb_dir/profiles.ini
+  local archive tmp
+  [[ -f $ini ]] || die "no Thunderbird profile found: $ini does not exist"
+  PROFILE_PATH= PROFILE_ID=
+  read_profile "$ini" || die "could not select a profile from $ini"
+  [[ -d $PROFILE_PATH ]] || die "profile directory not found: $PROFILE_PATH"
+  archive=$dest/$(backup_name "$PROFILE_PATH")
+
+  run mkdir -p -- "$dest" || die "cannot create backup directory $dest"
+  run cp -- "$ini" "$PROFILE_PATH/profiles.ini" || die "cannot copy profiles.ini into the profile"
+  if [[ -f $tb_dir/installs.ini ]]; then
+    run cp -- "$tb_dir/installs.ini" "$PROFILE_PATH/installs.ini" || die "cannot copy installs.ini into the profile"
+  fi
+
+  if [[ $DRY_RUN == 1 ]]; then
+    run tar -C "$(dirname -- "$PROFILE_PATH")" -czf "$archive" "$PROFILE_ID"
+    return 0
+  fi
+  tmp=$(mktemp -- "$dest/.backup.XXXXXX") || die "cannot create temporary file in $dest"
+  if ! tar -C "$(dirname -- "$PROFILE_PATH")" -czf "$tmp" "$PROFILE_ID"; then
+    rm -f -- "$tmp"
+    die "tar failed while archiving $PROFILE_PATH"
+  fi
+  if ! mv -- "$tmp" "$archive"; then
+    rm -f -- "$tmp"
+    die "cannot move archive to $archive"
+  fi
+  printf 'Profile %s backed up to %s\n' "$PROFILE_ID" "$archive"
+}
+
 usage() {
   cat <<EOF
 Usage: $SCRIPT_FILENAME [options]
