@@ -1,0 +1,14 @@
+{
+    "releases": {
+        "thunderbird-161.0": {"category": "major", "version": "161.0"},
+        "thunderbird-160.0": {"category": "major", "version": "160.0"},
+        "thunderbird-159.0": {"category": "major", "version": "159.0"},
+        "thunderbird-45.8.0": {"category": "major", "version": "45.8.0"},
+        "thunderbird-153.8.0esr": {"category": "esr", "version": "153.8.0esr"},
+        "thunderbird-128.11.1esr": {"category": "esr", "version": "128.11.1esr"},
+        "thunderbird-115.16.0esr": {"category": "esr", "version": "115.16.0esr"},
+        "thunderbird-162.0b3": {"category": "dev", "version": "162.0b3"},
+        "thunderbird-162.0b2": {"category": "dev", "version": "162.0b2"},
+        "thunderbird-latest-nightly": {"category": "stability", "version": "latest"}
+    }
+}

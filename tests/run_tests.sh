@@ -82,5 +82,52 @@ EMPTY_DIR=$(mktemp -d); : >"$EMPTY_DIR/thunderbird_versions.json"
 assert_fails "load_versions aborts on empty fetch response" env NO_NETWORK=0 PRODUCT_DETAILS_URL="file://$EMPTY_DIR" bash -c 'source "$1"; load_versions' _ "$ROOT/thunderbird_installer.sh"
 rm -rf "$EMPTY_DIR"
 
+RELEASES_JSON=$(cat "$ROOT/tests/fixtures/thunderbird.json")
+assert_eq "161.0 160.0 159.0 45.8.0" "$(versions_from_json "$RELEASES_JSON" thunderbird | tr '\n' ' ' | sed 's/ $//')" "stable list, newest first"
+assert_eq "153.8.0esr 128.11.1esr 115.16.0esr" "$(versions_from_json "$RELEASES_JSON" thunderbird-esr | tr '\n' ' ' | sed 's/ $//')" "esr list"
+assert_eq "162.0b3 162.0b2" "$(versions_from_json "$RELEASES_JSON" thunderbird-beta | tr '\n' ' ' | sed 's/ $//')" "beta list"
+assert_eq "thunderbird-esr" "$(infer_channel 153.8.0esr)" "infer esr"
+assert_eq "thunderbird-beta" "$(infer_channel 162.0b3)" "infer beta"
+assert_eq "thunderbird" "$(infer_channel 161.0)" "infer stable"
+assert_fails "infer rejects junk" infer_channel ../../etc
+assert_eq "en-US" "$(locale_by_index 1)" "locale index 1"
+assert_eq "sq" "$(locale_by_index 2)" "locale index 2"
+assert_fails "locale index out of range" locale_by_index 0
+assert_eq "en-US" "$(LANG_CODE=''; choose_locale </dev/null)" "non-tty defaults to en-US"
+assert_fails "locale rejects si" valid_locale si
+assert_eq "nb-NO" "$(LANG_CODE=nb-NO choose_locale)" "--lang wins"
+assert_eq "128.11.1esr" "$(version_by_index thunderbird-esr 2)" "version index 2 of esr"
+assert_fails "version index out of range" version_by_index thunderbird-esr 99
+
+assert_eq "54" "${#LANG_CODES[@]}" "54 locale codes"
+for gone in bn-BD si ta-LK; do assert_fails "locale rejects $gone" valid_locale "$gone"; done
+valid_locale nb-NO; assert_eq "0" "$?" "valid_locale accepts nb-NO"
+assert_fails "locale rejects junk" valid_locale ../x
+assert_fails "locale index above range" locale_by_index 55
+assert_eq "tr" "$(locale_by_index 50)" "locale index 50"
+assert_eq "cy" "$(locale_by_index 54)" "locale index 54 (last)"
+assert_fails "infer rejects empty" infer_channel ""
+assert_fails "infer rejects latest-nightly" infer_channel latest-nightly
+assert_fails "infer rejects 1.0b" infer_channel 1.0b
+assert_fails "choose_version non-tty dies" choose_version thunderbird-esr </dev/null
+assert_fails "version index 0" version_by_index thunderbird-esr 0
+assert_fails "version index junk" version_by_index thunderbird-esr x
+big='{"releases": {'
+for i in $(seq 1 60); do big+="\"thunderbird-$((100 + i)).0\": {}, "; done
+big+='"thunderbird-latest": {}}}'
+assert_eq "50" "$(versions_from_json "$big" thunderbird | wc -l | tr -d ' ')" "version list capped at 50"
+assert_eq "160.0" "$(versions_from_json "$big" thunderbird | head -n1)" "capped list starts at newest"
+
+RELEASES_JSON=""
+assert_fails "load_releases offline without fixture dies" load_releases
+RELEASES_JSON=$(RELEASES_FILE="$ROOT/tests/fixtures/thunderbird.json" bash -c 'source "$1"; load_releases; printf "%s" "$RELEASES_JSON"' _ "$ROOT/thunderbird_installer.sh")
+assert_contains "$RELEASES_JSON" "thunderbird-162.0b3" "load_releases reads RELEASES_FILE"
+EMPTY_FIXTURE=$(mktemp)
+assert_fails "load_releases aborts on empty RELEASES_FILE" env RELEASES_FILE="$EMPTY_FIXTURE" bash -c 'source "$1"; load_releases' _ "$ROOT/thunderbird_installer.sh"
+rm -f "$EMPTY_FIXTURE"
+EMPTY_DIR=$(mktemp -d); : >"$EMPTY_DIR/thunderbird.json"
+assert_fails "load_releases aborts on empty fetch response" env NO_NETWORK=0 PRODUCT_DETAILS_URL="file://$EMPTY_DIR" bash -c 'source "$1"; load_releases' _ "$ROOT/thunderbird_installer.sh"
+rm -rf "$EMPTY_DIR"
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]

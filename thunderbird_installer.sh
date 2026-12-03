@@ -110,6 +110,169 @@ require_version() {
   printf '%s\n' "$version"
 }
 
+RELEASES_JSON=${RELEASES_JSON:-}
+
+load_releases() {
+  local source_name
+  if [[ -n ${RELEASES_FILE:-} && -r $RELEASES_FILE ]]; then
+    source_name=$RELEASES_FILE
+    RELEASES_JSON=$(cat "$RELEASES_FILE") || die "cannot read $RELEASES_FILE"
+  else
+    need_net
+    source_name="$PRODUCT_DETAILS_URL/thunderbird.json"
+    RELEASES_JSON=$(curl -fsSL "$source_name") || die "failed to fetch $source_name"
+  fi
+  [[ $RELEASES_JSON =~ [^[:space:]] ]] || die "empty response from $source_name"
+}
+
+versions_from_json() {
+  local json=$1 channel=$2 re
+  case "$channel" in
+    thunderbird) re='^[0-9]+(\.[0-9]+)*$' ;;
+    thunderbird-esr) re='^[0-9]+(\.[0-9]+)*esr$' ;;
+    thunderbird-beta) re='^[0-9]+(\.[0-9]+)*b[0-9]+$' ;;
+    *) die "unknown channel: $channel" ;;
+  esac
+  printf '%s\n' "$json" |
+    grep -oE '"thunderbird-[^"]+"' |
+    sed 's/^"thunderbird-//; s/"$//' |
+    grep -E "$re" |
+    sort -Vr |
+    head -n 50
+}
+
+infer_channel() {
+  local version=$1
+  if valid_version thunderbird-esr "$version"; then
+    printf 'thunderbird-esr\n'
+  elif valid_version thunderbird-beta "$version"; then
+    printf 'thunderbird-beta\n'
+  elif valid_version thunderbird "$version"; then
+    printf 'thunderbird\n'
+  else
+    die "cannot determine channel for version '$version'"
+  fi
+}
+
+LANG_TABLE=(
+  "English (US)               lang=en-US"
+  "Albanian                   lang=sq"
+  "Arabic                     lang=ar"
+  "Armenian                   lang=hy-AM"
+  "Asturian                   lang=ast"
+  "Basque                     lang=eu"
+  "Belarusian                 lang=be"
+  "Breton                     lang=br"
+  "Bulgarian                  lang=bg"
+  "Catalan                    lang=ca"
+  "Chinese (Simplified)       lang=zh-CN"
+  "Chinese (Traditional)      lang=zh-TW"
+  "Croatian                   lang=hr"
+  "Czech                      lang=cs"
+  "Danish                     lang=da"
+  "Dutch                      lang=nl"
+  "English (British)          lang=en-GB"
+  "Estonian                   lang=et"
+  "Finnish                    lang=fi"
+  "French                     lang=fr"
+  "Frisian                    lang=fy-NL"
+  "Gaelic (Scotland)          lang=gd"
+  "Galician                   lang=gl"
+  "German                     lang=de"
+  "Greek                      lang=el"
+  "Hebrew                     lang=he"
+  "Hungarian                  lang=hu"
+  "Icelandic                  lang=is"
+  "Indonesian                 lang=id"
+  "Irish                      lang=ga-IE"
+  "Italian                    lang=it"
+  "Korean                     lang=ko"
+  "Lithuanian                 lang=lt"
+  "Lower Sorbian              lang=dsb"
+  "Norwegian (Bokmål)         lang=nb-NO"
+  "Norwegian (Nynorsk)        lang=nn-NO"
+  "Polish                     lang=pl"
+  "Portuguese (Brazilian)     lang=pt-BR"
+  "Portuguese (Portugal)      lang=pt-PT"
+  "Punjabi (India)            lang=pa-IN"
+  "Romanian                   lang=ro"
+  "Romansh                    lang=rm"
+  "Russian                    lang=ru"
+  "Serbian                    lang=sr"
+  "Slovak                     lang=sk"
+  "Slovenian                  lang=sl"
+  "Spanish (Argentina)        lang=es-AR"
+  "Spanish (Spain)            lang=es-ES"
+  "Swedish                    lang=sv-SE"
+  "Turkish                    lang=tr"
+  "Ukrainian                  lang=uk"
+  "Upper Sorbian              lang=hsb"
+  "Vietnamese                 lang=vi"
+  "Welsh                      lang=cy"
+)
+
+LANG_CODES=()
+for _entry in "${LANG_TABLE[@]}"; do
+  LANG_CODES+=("${_entry##*lang=}")
+done
+unset _entry
+
+valid_locale() {
+  local code
+  for code in "${LANG_CODES[@]}"; do
+    [[ $code == "$1" ]] && return 0
+  done
+  return 1
+}
+
+locale_by_index() {
+  [[ $1 =~ ^[0-9]+$ ]] || return 1
+  (($1 >= 1 && $1 <= ${#LANG_CODES[@]})) || return 1
+  printf '%s\n' "${LANG_CODES[$(($1 - 1))]}"
+}
+
+choose_locale() {
+  local i choice code
+  if [[ -n ${LANG_CODE:-} ]]; then
+    printf '%s\n' "$LANG_CODE"
+    return 0
+  fi
+  if [[ ! -t 0 ]]; then
+    printf 'en-US\n'
+    return 0
+  fi
+  for i in "${!LANG_TABLE[@]}"; do
+    printf '%d: %s\n' "$((i + 1))" "${LANG_TABLE[i]}" >&2
+  done
+  printf 'Select a language [1]: ' >&2
+  read -r choice || choice=
+  choice=${choice:-1}
+  code=$(locale_by_index "$choice") || die "invalid language selection: $choice"
+  printf '%s\n' "$code"
+}
+
+version_by_index() {
+  local channel=$1 n=$2 list
+  [[ $n =~ ^[0-9]+$ ]] || return 1
+  [[ -n ${RELEASES_JSON:-} ]] || load_releases
+  list=$(versions_from_json "$RELEASES_JSON" "$channel") || return 1
+  ((n >= 1 && n <= $(printf '%s\n' "$list" | grep -c .))) || return 1
+  printf '%s\n' "$list" | sed -n "${n}p"
+}
+
+choose_version() {
+  local channel=$1 list choice version
+  [[ -t 0 ]] || die "a version selection requires an interactive terminal"
+  [[ -n ${RELEASES_JSON:-} ]] || load_releases
+  list=$(versions_from_json "$RELEASES_JSON" "$channel") || exit 1
+  [[ -n $list ]] || die "no versions found for channel $channel"
+  printf '%s\n' "$list" | awk '{ printf "%d: %s\n", NR, $0 }' >&2
+  printf 'Select a version: ' >&2
+  read -r choice || choice=
+  version=$(version_by_index "$channel" "$choice") || die "invalid version selection: ${choice:-<empty>}"
+  printf '%s\n' "$version"
+}
+
 usage() {
   cat <<EOF
 Usage: $SCRIPT_FILENAME [options]
