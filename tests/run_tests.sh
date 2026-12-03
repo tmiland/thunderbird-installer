@@ -722,6 +722,8 @@ assert_fails "-rl menu without a tty" parse_args -rl </dev/null
 assert_fails "-rl menu clashes with -e" parse_args -e -rl </dev/null
 assert_fails "-u without channel" parse_args -u
 assert_fails "-u with a version" parse_args -u -l 161.0
+assert_fails "-u with -rl menu" parse_args -u -rl
+assert_fails "-u -l with -rl menu" parse_args -u -l -rl
 assert_fails "-u with --lang" parse_args -u -l --lang de
 assert_fails "-u with --no-verify" parse_args -u -l --no-verify
 assert_fails "two channels" parse_args -l -e
@@ -743,7 +745,13 @@ assert_fails "unknown option" parse_args --nope
 assert_fails "no args" parse_args
 assert_fails "only --dry-run" parse_args --dry-run
 assert_fails "-bp with a channel" parse_args -bp -l
+assert_fails "-bp with -rl menu" parse_args -bp -rl
+assert_fails "--check then -l" parse_args --check -l
+assert_fails "-bp /x then -l" parse_args -bp /x -l
 assert_fails "-bp with --lang" parse_args -bp --lang de
+NO_VERIFY=1; parse_args -l; assert_eq "0" "$NO_VERIFY" "inherited NO_VERIFY is reset by parse_args"; NO_VERIFY=$OLD9_NV
+NO_VERIFY=1; parse_args -u -e; assert_eq "0" "$NO_VERIFY" "inherited NO_VERIFY does not leak into uninstall"; NO_VERIFY=$OLD9_NV
+NO_VERIFY=1; parse_args --check; assert_eq "0" "$NO_VERIFY" "inherited NO_VERIFY does not leak into check"; NO_VERIFY=$OLD9_NV
 DRY_RUN=0
 parse_args --dry-run -l --lang en-US; assert_eq "1" "$DRY_RUN" "dry-run flag"; DRY_RUN=0
 parse_args -l --lang en-US --dry-run; assert_eq "1" "$DRY_RUN" "dry-run flag after the action"; DRY_RUN=0
@@ -777,6 +785,9 @@ out=$(m9 -l --lang en-US); assert_contains "$out" "install thunderbird|latest|en
 assert_eq "1.1.0" "$(m9 --version)" "main --version"
 assert_contains "$(m9 -h)" "Usage:" "main -h prints usage"
 assert_fails "main --check is not implemented" bash -c 'source "$1"; unset -f check_upstream; main --check' _ "$ROOT/thunderbird_installer.sh"
+out=$( (VERSIONS_JSON='{"x":"y"}'; m9 -l --lang en-US) 2>&1); assert_eq "1" "$(printf '%s\n' "$out" | grep -c '^Error:')" "metadata failure reports exactly one error"
+assert_not_contains "$out" "install thunderbird" "metadata failure stops before installing"
+assert_eq "1" "$(NO_VERIFY=1 bash -c 'source "$1"; install_channel() { printf "%s" "$NO_VERIFY"; }; main -l 161.0' _ "$ROOT/thunderbird_installer.sh" </dev/null 2>&1 | grep -c '^0$')" "main resets inherited NO_VERIFY before install"
 out=$(m9 -l 161.0 -u 2>&1); assert_contains "$out" "Usage:" "usage printed on a conflicting action"
 assert_not_contains "$out" "install thunderbird" "conflict runs nothing"
 out=$(m9 -u -l 161.0 2>&1 | grep -c '^uninstall' || true); assert_eq "0" "$out" "uninstall with a version runs nothing"
