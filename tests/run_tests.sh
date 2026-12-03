@@ -161,6 +161,7 @@ ARCH=aarch64 assert_fails "aarch64 refused" require_x86_64
 ARCH=i686 assert_fails "i686 refused" require_x86_64
 assert_contains "$(ARCH=aarch64 bash -c 'source "$1"; require_x86_64' _ "$ROOT/thunderbird_installer.sh" 2>&1)" "x86_64" "arch refusal names x86_64"
 
+AGENTS_BEFORE=$(pgrep -a gpg-agent | sort)
 TMP=$(mktemp -d)
 KEYHOME=$(mktemp -d); chmod 700 "$KEYHOME"
 GNUPGHOME=$KEYHOME gpg --batch --pinentry-mode loopback --passphrase '' --quick-gen-key 'Thunderbird Test <test@example.invalid>' ed25519 sign 0 >/dev/null 2>&1
@@ -201,9 +202,9 @@ printf 'payload\n' >"$TMP/$REL"
 
 OUTER_HOME=/nonexistent-gnupghome
 (GNUPGHOME=$OUTER_HOME verify_signature "$WORK/gh1" "$TMP/testkey.asc" "$TMP/SHA512SUMS" "$TMP/SHA512SUMS.asc") >/dev/null 2>&1; assert_eq "0" "$?" "verify_signature passes on good signature"
-GNUPGHOME=$OUTER_HOME bash -c 'source "$1"; verify_signature "$2" "$3" "$4" "$5" >/dev/null 2>&1; printf "%s" "$GNUPGHOME"' _ "$ROOT/thunderbird_installer.sh" "$WORK/gh2" "$TMP/testkey.asc" "$TMP/SHA512SUMS" "$TMP/SHA512SUMS.asc" >"$WORK/gh_after"
+GNUPGHOME=$OUTER_HOME VERIFY_KEY_FPR=$TEST_FPR bash -c 'source "$1"; verify_signature "$2" "$3" "$4" "$5" >/dev/null 2>&1; printf "%s" "$GNUPGHOME"' _ "$ROOT/thunderbird_installer.sh" "$WORK/gh2" "$TMP/testkey.asc" "$TMP/SHA512SUMS" "$TMP/SHA512SUMS.asc" >"$WORK/gh_after"
 assert_eq "$OUTER_HOME" "$(cat "$WORK/gh_after")" "verify_signature restores GNUPGHOME"
-env -u GNUPGHOME bash -c 'source "$1"; verify_signature "$2" "$3" "$4" "$5" >/dev/null 2>&1; printf "%s" "${GNUPGHOME-unset}"' _ "$ROOT/thunderbird_installer.sh" "$WORK/gh3" "$TMP/testkey.asc" "$TMP/SHA512SUMS" "$TMP/SHA512SUMS.asc" >"$WORK/gh_after"
+env -u GNUPGHOME VERIFY_KEY_FPR="$TEST_FPR" bash -c 'source "$1"; verify_signature "$2" "$3" "$4" "$5" >/dev/null 2>&1; printf "%s" "${GNUPGHOME-unset}"' _ "$ROOT/thunderbird_installer.sh" "$WORK/gh3" "$TMP/testkey.asc" "$TMP/SHA512SUMS" "$TMP/SHA512SUMS.asc" >"$WORK/gh_after"
 assert_eq "unset" "$(cat "$WORK/gh_after")" "verify_signature does not leak GNUPGHOME"
 cp "$TMP/SHA512SUMS" "$TMP/SHA512SUMS.good"
 printf '0000  evil\n' >>"$TMP/SHA512SUMS"
@@ -236,8 +237,37 @@ mkdir -p "$WORK/mirror/161.0/linux-x86_64/en-US"
 cp "$TMP/SHA512SUMS" "$TMP/SHA512SUMS.asc" "$WORK/mirror/161.0/linux-x86_64/en-US/"
 NO_NETWORK=0 DOWNLOAD_BASE_URL="file://$WORK/mirror" bash -c 'source "$1"; fetch_sums "$2" 161.0 en-US' _ "$ROOT/thunderbird_installer.sh" "$WORK/dl4" >/dev/null 2>&1
 assert_eq "0" "$([[ -s $WORK/dl4/SHA512SUMS && -s $WORK/dl4/SHA512SUMS.asc ]]; echo $?)" "fetch_sums downloads both files"
+
+BHOME=$(mktemp -d); chmod 700 "$BHOME"
+GNUPGHOME=$BHOME gpg --batch --pinentry-mode loopback --passphrase '' --quick-gen-key 'Attacker <evil@example.invalid>' ed25519 sign 0 >/dev/null 2>&1
+GNUPGHOME=$BHOME gpg --armor --export >"$TMP/attacker_pub.asc" 2>/dev/null
+GNUPGHOME=$BHOME gpg --armor --export-secret-keys >"$TMP/attacker_sec.asc" 2>/dev/null
+GNUPGHOME=$BHOME gpg --batch --detach-sign -o "$TMP/SHA512SUMS.evil.asc" "$TMP/SHA512SUMS" 2>/dev/null
+cat "$TMP/testkey.asc" "$TMP/attacker_sec.asc" >"$TMP/mixed_sec.asc"
+cat "$TMP/testkey.asc" "$TMP/attacker_pub.asc" >"$TMP/two_pub.asc"
+assert_fails "attacker signature alone is rejected" verify_signature "$WORK/gx0" "$TMP/attacker_pub.asc" "$TMP/SHA512SUMS" "$TMP/SHA512SUMS.evil.asc"
+assert_fails "pin rejects pinned pub plus attacker secret key" verify_key_pin "$TMP/mixed_sec.asc"
+assert_contains "$( (verify_key_pin "$TMP/mixed_sec.asc") 2>&1)" "key fingerprint" "pub+sec rejection names the step"
+assert_fails "pin rejects two public keys" verify_key_pin "$TMP/two_pub.asc"
+assert_contains "$( (verify_key_pin "$TMP/two_pub.asc") 2>&1)" "2 primary keys" "two-pub rejection counts the keys"
+assert_fails "unpinned signer rejected with pub+sec file" verify_signature "$WORK/gx1" "$TMP/mixed_sec.asc" "$TMP/SHA512SUMS" "$TMP/SHA512SUMS.evil.asc"
+assert_contains "$( (verify_signature "$WORK/gx2b" "$TMP/two_pub.asc" "$TMP/SHA512SUMS" "$TMP/SHA512SUMS.evil.asc") 2>&1)" "expected $VERIFY_KEY_FPR" "unpinned signer failure names the pin"
+assert_fails "unpinned signer rejected with two-pub file" verify_signature "$WORK/gx2" "$TMP/two_pub.asc" "$TMP/SHA512SUMS" "$TMP/SHA512SUMS.evil.asc"
+(verify_signature "$WORK/gx3" "$TMP/two_pub.asc" "$TMP/SHA512SUMS" "$TMP/SHA512SUMS.asc") >/dev/null 2>&1; assert_eq "0" "$?" "pinned signer still verifies when extra public key is present"
+cp "$TMP/SHA512SUMS.asc" "$TMP/SHA512SUMS.asc.good"
+cp "$TMP/SHA512SUMS.evil.asc" "$TMP/SHA512SUMS.asc"
+assert_fails "verify_release rejects attacker-signed sums with pub+sec KEY_FILE" env KEY_FILE="$TMP/mixed_sec.asc" VERIFY_KEY_FPR="$TEST_FPR" bash -c 'source "$1"; verify_release "$2" "$3"' _ "$ROOT/thunderbird_installer.sh" "$TMP" "$REL"
+assert_fails "verify_release rejects attacker-signed sums with two-pub KEY_FILE" env KEY_FILE="$TMP/two_pub.asc" VERIFY_KEY_FPR="$TEST_FPR" bash -c 'source "$1"; verify_release "$2" "$3"' _ "$ROOT/thunderbird_installer.sh" "$TMP" "$REL"
+assert_fails "verify_release rejects attacker-signed sums with attacker-only KEY_FILE" env KEY_FILE="$TMP/attacker_pub.asc" VERIFY_KEY_FPR="$TEST_FPR" bash -c 'source "$1"; verify_release "$2" "$3"' _ "$ROOT/thunderbird_installer.sh" "$TMP" "$REL"
+mv "$TMP/SHA512SUMS.asc.good" "$TMP/SHA512SUMS.asc"
+for _h in "$KEYHOME" "$BHOME" "$WORK"/gh* "$WORK"/gx*; do
+  [[ -d $_h ]] && GNUPGHOME=$_h gpgconf --kill all >/dev/null 2>&1
+done
+unset _h
+AGENTS_NEW=$(comm -13 <(printf '%s\n' "$AGENTS_BEFORE") <(pgrep -a gpg-agent | sort))
+assert_eq "" "$AGENTS_NEW" "test block leaves no gpg-agent behind"
 unset KEY_FILE
-rm -rf "$TMP" "$KEYHOME" "$WORK"
+rm -rf "$TMP" "$KEYHOME" "$BHOME" "$WORK"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]
