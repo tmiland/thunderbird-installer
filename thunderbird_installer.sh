@@ -39,12 +39,18 @@ VERSION='1.1.0'
 #------------------------------------------------------------------------------#
 
 SCRIPT_FILENAME=$(basename "$(readlink -f "${BASH_SOURCE[0]}")")
-# shellcheck disable=SC2034 # used by later tasks (res/ lookup)
 SCRIPT_DIR=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
 
 PRODUCT_DETAILS_URL=${PRODUCT_DETAILS_URL:-https://product-details.mozilla.org/1.0}
 DOWNLOAD_REDIRECT=${DOWNLOAD_REDIRECT:-https://download.mozilla.org}
 DOWNLOAD_BASE_URL=${DOWNLOAD_BASE_URL:-https://download-installer.cdn.mozilla.net/pub/thunderbird/releases}
+THUNDERBIRD_INSTALL_DIR=${THUNDERBIRD_INSTALL_DIR:-/opt}
+BIN_DIR=${BIN_DIR:-/usr/local/bin}
+APPLICATIONS_DIR=${APPLICATIONS_DIR:-/usr/local/share/applications}
+DESKTOP_FALLBACK_URL=${DESKTOP_FALLBACK_URL:-https://raw.githubusercontent.com/tmiland/thunderbird-installer/main/res}
+OS_RELEASE_FILE=${OS_RELEASE_FILE:-/etc/os-release}
+DRY_RUN=${DRY_RUN:-0}
+if ((EUID == 0)); then SUDO=(); else SUDO=(sudo); fi
 
 die() {
   printf 'Error: %s\n' "$*" >&2
@@ -414,6 +420,220 @@ choose_version() {
   read -r choice || choice=
   version=$(version_by_index "$channel" "$choice") || die "invalid version selection: ${choice:-<empty>}"
   printf '%s\n' "$version"
+}
+
+as_root() {
+  "${SUDO[@]+"${SUDO[@]}"}" "$@"
+}
+
+run() {
+  if [[ $DRY_RUN == 1 ]]; then
+    printf '+'
+    printf ' %q' "$@"
+    printf '\n'
+    return 0
+  fi
+  "$@"
+}
+
+run_root() {
+  run "${SUDO[@]+"${SUDO[@]}"}" "$@"
+}
+
+http_status() {
+  need_net
+  curl -sIL -o /dev/null -w '%{http_code}' "$1"
+}
+
+RESOLVED_VERSION=
+RESOLVED_RELPATH=
+
+resolve_latest() {
+  local channel=$1 lang=$2 url version file got_lang
+  need_net
+  url=$(curl -sIL -o /dev/null -w '%{url_effective}' "$(latest_url "$channel" "$lang")") ||
+    die "failed to resolve the latest $channel download"
+  [[ $url =~ /releases/([^/]+)/linux-x86_64/([^/]+)/([^/?#]+)$ ]] ||
+    die "unexpected redirect target for latest $channel: ${url:-<empty>}"
+  version=${BASH_REMATCH[1]}
+  got_lang=${BASH_REMATCH[2]}
+  file=${BASH_REMATCH[3]}
+  valid_version "$channel" "$version" ||
+    die "latest $channel resolved to unexpected version '$version'"
+  [[ $got_lang == "$lang" ]] ||
+    die "latest $channel resolved to locale '$got_lang', expected '$lang'"
+  [[ $file == "thunderbird-$version.tar.xz" || $file == "thunderbird-$version.tar.bz2" ]] ||
+    die "latest $channel resolved to unexpected file '$file'"
+  RESOLVED_VERSION=$version
+  RESOLVED_RELPATH=linux-x86_64/$lang/$file
+}
+
+swap_install() {
+  local staged=$1 target=$2 previous=$2.previous
+  [[ -n $target ]] || die "swap_install: empty target"
+  as_root rm -rf -- "$previous" || die "cannot clear stale $previous"
+  if [[ -e $target ]]; then
+    as_root mv -- "$target" "$previous" || die "cannot move $target aside"
+  fi
+  if ! as_root mv -- "$staged" "$target"; then
+    if [[ -e $previous ]]; then
+      as_root mv -- "$previous" "$target" ||
+        die "installing $target failed and restoring failed; previous install is at $previous"
+    fi
+    die "installing $target failed; previous install restored"
+  fi
+}
+
+finalize_install() {
+  [[ -n $1 ]] || die "finalize_install: empty target"
+  as_root rm -rf -- "$1.previous" || warn "could not remove $1.previous"
+}
+
+install_desktop() {
+  local channel=$1 src content line icon exec_path
+  local target=$THUNDERBIRD_INSTALL_DIR/$channel
+  icon=$target/chrome/icons/default/default128.png
+  exec_path=$target/thunderbird
+  src=$SCRIPT_DIR/res/$channel.desktop
+  if [[ -r $src ]]; then
+    content=$(cat "$src") || die "cannot read $src"
+  else
+    need_net
+    content=$(curl -fsSL "$DESKTOP_FALLBACK_URL/$channel.desktop") ||
+      die "no desktop file for $channel: $src is missing and the download failed"
+  fi
+  [[ -n $content ]] || die "desktop file for $channel is empty"
+  as_root mkdir -p "$APPLICATIONS_DIR" || die "cannot create $APPLICATIONS_DIR"
+  while IFS= read -r line || [[ -n $line ]]; do
+    case $line in
+      Icon=thunderbird) line=Icon=$icon ;;
+      "Exec=/opt/thunderbird/thunderbird"*) line=Exec=$exec_path${line#Exec=/opt/thunderbird/thunderbird} ;;
+    esac
+    printf '%s\n' "$line"
+  done <<<"$content" | as_root tee "$APPLICATIONS_DIR/$channel.desktop" >/dev/null ||
+    die "cannot write $APPLICATIONS_DIR/$channel.desktop"
+  if command -v update-menus >/dev/null 2>&1; then
+    as_root update-menus || warn "update-menus failed"
+  fi
+}
+
+distro_group() {
+  local id id_like word
+  [[ -r $OS_RELEASE_FILE ]] || return 0
+  id=$(sed -n 's/^ID=//p' "$OS_RELEASE_FILE" | head -n1 | tr -d "\"'")
+  id_like=$(sed -n 's/^ID_LIKE=//p' "$OS_RELEASE_FILE" | head -n1 | tr -d "\"'")
+  for word in $id $id_like; do
+    case $word in
+      debian | ubuntu | linuxmint | pop | devuan | pureos)
+        printf 'Debian\n'
+        return 0
+        ;;
+    esac
+  done
+  return 0
+}
+
+pkg_installed() {
+  dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -qx 'install ok installed'
+}
+
+install_prereqs() {
+  local relpath=$2 pkg wanted missing=()
+  [[ $(distro_group) == Debian ]] ||
+    die "unsupported distribution: automatic prerequisite installation only supports Debian-based systems"
+  wanted=(menu debianutils gnupg)
+  [[ $relpath == *.tar.bz2 ]] && wanted+=(bzip2)
+  for pkg in "${wanted[@]}"; do
+    pkg_installed "$pkg" || missing+=("$pkg")
+  done
+  ((${#missing[@]} == 0)) && return 0
+  run_root apt-get install -y "${missing[@]}" ||
+    die "failed to install prerequisites: ${missing[*]}"
+}
+
+STAGING_DIR=
+
+cleanup_staging() {
+  if [[ -n $STAGING_DIR && -d $STAGING_DIR ]]; then
+    rm -rf -- "$STAGING_DIR"
+  fi
+  STAGING_DIR=
+  return 0
+}
+
+install_channel() {
+  local channel=$1 version=$2 lang=$3 sums relpath url unpacked target status
+  require_x86_64
+  case $channel in
+    thunderbird | thunderbird-esr | thunderbird-beta) ;;
+    *) die "unknown channel: $channel" ;;
+  esac
+  valid_locale "$lang" || die "unsupported locale: $lang"
+  if [[ $version != latest ]]; then
+    valid_version "$channel" "$version" || die "invalid version '$version' for channel $channel"
+  fi
+
+  STAGING_DIR=$(mktemp -d "${TMPDIR:-/tmp}/thunderbird-installer.XXXXXXXX") ||
+    die "cannot create a staging directory"
+  trap cleanup_staging EXIT
+  trap 'cleanup_staging; exit 130' INT
+  trap 'cleanup_staging; exit 143' TERM
+  trap 'cleanup_staging; exit 129' HUP
+
+  if [[ $version == latest ]]; then
+    resolve_latest "$channel" "$lang"
+    version=$RESOLVED_VERSION
+    relpath=$RESOLVED_RELPATH
+    [[ $DRY_RUN == 1 ]] || fetch_sums "$STAGING_DIR" "$version" "$lang"
+  else
+    fetch_sums "$STAGING_DIR" "$version" "$lang"
+    sums=$(cat "$STAGING_DIR/SHA512SUMS") || die "cannot read SHA512SUMS"
+    relpath=$(sums_path "$sums" "$version" "$lang") ||
+      die "no linux-x86_64/$lang archive for $channel $version in SHA512SUMS"
+  fi
+
+  install_prereqs "$channel" "$relpath"
+
+  url=$(archive_url "$version" "$lang" "$relpath")
+  target=$THUNDERBIRD_INSTALL_DIR/$channel
+  unpacked=$STAGING_DIR/unpacked
+
+  if [[ $DRY_RUN == 1 ]]; then
+    run curl -fL --proto '=https' -o "$STAGING_DIR/$relpath" "$url"
+    run tar -xf "$STAGING_DIR/$relpath" -C "$unpacked"
+    [[ ! -e $target ]] || run_root mv -- "$target" "$target.previous"
+    run_root mv -- "$unpacked/thunderbird" "$target"
+    run_root ln -sfn "$target/thunderbird" "$BIN_DIR/$channel"
+    run_root tee "$APPLICATIONS_DIR/$channel.desktop"
+    cleanup_staging
+    trap - EXIT INT TERM HUP
+    return 0
+  fi
+
+  status=$(http_status "$url") || die "cannot check $url"
+  [[ $status == 200 ]] || die "download not available (HTTP ${status:-none}): $url"
+  mkdir -p "$STAGING_DIR/${relpath%/*}" || die "cannot create staging directory"
+  curl -fL --proto '=https' -o "$STAGING_DIR/$relpath" "$url" || die "download failed: $url"
+  verify_release "$STAGING_DIR" "$relpath"
+
+  mkdir -p "$unpacked" || die "cannot create $unpacked"
+  tar -xf "$STAGING_DIR/$relpath" --no-same-owner -C "$unpacked" || die "failed to extract $relpath"
+  [[ -f $unpacked/thunderbird/thunderbird && -x $unpacked/thunderbird/thunderbird ]] ||
+    die "extracted archive has no executable thunderbird/thunderbird"
+  [[ -f $unpacked/thunderbird/application.ini ]] ||
+    die "extracted archive has no thunderbird/application.ini"
+
+  as_root mkdir -p "$THUNDERBIRD_INSTALL_DIR" "$BIN_DIR" || die "cannot create install directories"
+  swap_install "$unpacked/thunderbird" "$target"
+  if ((EUID == 0 || ${#SUDO[@]} > 0)); then
+    as_root chown -R root:root "$target" || die "cannot set ownership of $target (previous install kept at $target.previous)"
+  fi
+  as_root ln -sfn "$target/thunderbird" "$BIN_DIR/$channel" ||
+    die "cannot link $BIN_DIR/$channel (previous install kept at $target.previous)"
+  install_desktop "$channel"
+  finalize_install "$target"
+  cleanup_staging
+  trap - EXIT INT TERM HUP
 }
 
 usage() {
