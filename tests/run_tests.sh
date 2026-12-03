@@ -269,5 +269,207 @@ assert_eq "" "$AGENTS_NEW" "test block leaves no gpg-agent behind"
 unset KEY_FILE
 rm -rf "$TMP" "$KEYHOME" "$BHOME" "$WORK"
 
+T6=$(mktemp -d)
+T=$T6
+mkdir -p "$T/opt/thunderbird" "$T/new"; echo old > "$T/opt/thunderbird/marker"; echo new > "$T/new/marker"
+SUDO=()
+swap_install "$T/new" "$T/opt/thunderbird"
+assert_eq "new" "$(cat "$T/opt/thunderbird/marker")" "swap installs new tree"
+assert_eq "old" "$(cat "$T/opt/thunderbird.previous/marker")" "previous kept during swap"
+finalize_install "$T/opt/thunderbird"
+assert_fails "previous removed on finalize" test -e "$T/opt/thunderbird.previous"
+assert_fails "failed swap restores previous" swap_install "$T/missing" "$T/opt/thunderbird"
+assert_eq "new" "$(cat "$T/opt/thunderbird/marker")" "restored tree intact"
+assert_fails "restore leaves no previous behind" test -e "$T/opt/thunderbird.previous"
+mkdir -p "$T/opt/fresh-src"; echo f > "$T/opt/fresh-src/marker"
+swap_install "$T/opt/fresh-src" "$T/opt/fresh"
+assert_eq "f" "$(cat "$T/opt/fresh/marker")" "swap works when no target exists"
+assert_fails "no previous when target was absent" test -e "$T/opt/fresh.previous"
+mkdir -p "$T/opt/stale.previous" "$T/opt/stale" "$T/stale-new"; echo s > "$T/opt/stale.previous/leftover"; echo n > "$T/stale-new/marker"
+swap_install "$T/stale-new" "$T/opt/stale"
+assert_fails "stale previous is replaced, not nested" test -e "$T/opt/stale.previous/stale"
+assert_eq "n" "$(cat "$T/opt/stale/marker")" "swap over stale previous installs new tree"
+
+as_root_log=$(SUDO=(echo); as_root mv a b)
+assert_eq "mv a b" "$as_root_log" "as_root runs the command through SUDO"
+assert_eq "ok" "$(SUDO=(); as_root printf ok)" "as_root works with empty SUDO"
+assert_eq "+ mv a\ b c" "$(DRY_RUN=1 run mv 'a b' c)" "run prints quoted command under DRY_RUN"
+assert_eq "ran" "$(DRY_RUN=0 run printf ran)" "run executes without DRY_RUN"
+DRY_RUN=1 run touch "$T/dry-should-not-exist" >/dev/null
+assert_fails "run does nothing under DRY_RUN" test -e "$T/dry-should-not-exist"
+assert_eq "+ sudo mv a b" "$(DRY_RUN=1; SUDO=(sudo); run_root mv a b)" "run_root prefixes SUDO"
+
+mkdir -p "$T/res"; printf 'Icon=thunderbird\nExec=thunderbird %%u\nExec=/opt/thunderbird/thunderbird -compose\n' > "$T/res/thunderbird.desktop"
+printf 'Icon=thunderbird\nExec=thunderbird-esr %%u\nExec=/opt/thunderbird/thunderbird -compose\n' > "$T/res/thunderbird-esr.desktop"
+THUNDERBIRD_INSTALL_DIR="$T/opt"; SCRIPT_DIR="$T" APPLICATIONS_DIR="$T/apps"; SUDO=(); install_desktop thunderbird
+assert_contains "$(cat "$T/apps/thunderbird.desktop")" "Icon=$T/opt/thunderbird/chrome/icons/default/default128.png" "desktop icon rewritten"
+assert_contains "$(cat "$T/apps/thunderbird.desktop")" "Exec=thunderbird %u" "desktop launcher line kept"
+install_desktop thunderbird-esr
+assert_contains "$(cat "$T/apps/thunderbird-esr.desktop")" "Icon=$T/opt/thunderbird-esr/chrome/icons/default/default128.png" "esr desktop icon uses esr dir"
+assert_contains "$(cat "$T/apps/thunderbird-esr.desktop")" "Exec=$T/opt/thunderbird-esr/thunderbird -compose" "compose action points at channel dir"
+assert_not_contains "$(cat "$T/apps/thunderbird-esr.desktop")" "/opt/thunderbird/thunderbird" "no hardcoded /opt/thunderbird left"
+rm -rf "$T/apps"
+assert_fails "install_desktop dies with no local file and no network" env NO_NETWORK=1 APPLICATIONS_DIR="$T/apps2" bash -c 'source "$1"; SCRIPT_DIR="$2"; SUDO=(); install_desktop thunderbird' _ "$ROOT/thunderbird_installer.sh" "$T/noscript"
+assert_fails "install_desktop dies when fallback fetch fails" env NO_NETWORK=0 APPLICATIONS_DIR="$T/apps2" bash -c 'source "$1"; SCRIPT_DIR="$2"; SUDO=(); curl() { return 22; }; install_desktop thunderbird' _ "$ROOT/thunderbird_installer.sh" "$T/noscript"
+assert_fails "failed desktop fallback writes nothing" test -e "$T/apps2/thunderbird.desktop"
+(NO_NETWORK=0 APPLICATIONS_DIR="$T/apps3" THUNDERBIRD_INSTALL_DIR="$T/opt" bash -c 'source "$1"; SCRIPT_DIR="$2"; SUDO=(); curl() { printf "Icon=thunderbird\nExec=remote\n"; }; install_desktop thunderbird' _ "$ROOT/thunderbird_installer.sh" "$T/noscript") >/dev/null 2>&1
+assert_contains "$(cat "$T/apps3/thunderbird.desktop" 2>/dev/null)" "Exec=remote" "install_desktop falls back to remote copy"
+assert_contains "$(cat "$T/apps3/thunderbird.desktop" 2>/dev/null)" "Icon=$T/opt/thunderbird/chrome" "fallback copy gets icon rewritten"
+SCRIPT_DIR="$T" APPLICATIONS_DIR="$T/apps4"
+(update-menus() { : >"$T/menus-ran"; }; install_desktop thunderbird) >/dev/null 2>&1
+assert_eq "0" "$([[ -e $T/menus-ran ]]; echo $?)" "update-menus runs when available"
+mkdir -p "$T/pathbin"; for _b in tee mkdir cat; do ln -s "$(command -v $_b)" "$T/pathbin/$_b"; done; unset _b
+(PATH="$T/pathbin"; APPLICATIONS_DIR="$T/apps5"; install_desktop thunderbird) >/dev/null 2>&1
+assert_eq "0" "$([[ -s $T/apps5/thunderbird.desktop ]]; echo $?)" "install_desktop succeeds without update-menus"
+
+assert_eq "1" "$(
+  curl() { printf '%s' "$*" >"$T/curl-args"; printf 'https://download-installer.cdn.mozilla.net/pub/thunderbird/releases/128.11.1esr/linux-x86_64/nb-NO/thunderbird-128.11.1esr.tar.bz2'; }
+  NO_NETWORK=0; resolve_latest thunderbird-esr nb-NO; [[ $RESOLVED_VERSION == 128.11.1esr && $RESOLVED_RELPATH == linux-x86_64/nb-NO/thunderbird-128.11.1esr.tar.bz2 ]] && echo 1
+)" "resolve_latest parses version and relpath"
+assert_contains "$(cat "$T/curl-args")" "-sIL" "resolve_latest follows redirects with HEAD"
+assert_contains "$(cat "$T/curl-args")" "product=thunderbird-esr-latest&os=linux64&lang=nb-NO" "resolve_latest uses the latest product URL"
+assert_fails "resolve_latest dies offline" resolve_latest thunderbird en-US
+assert_fails "resolve_latest dies on unexpected URL" bash -c 'source "$1"; NO_NETWORK=0; curl() { printf "https://example.com/oops"; }; resolve_latest thunderbird en-US' _ "$ROOT/thunderbird_installer.sh"
+assert_fails "resolve_latest dies on empty URL" bash -c 'source "$1"; NO_NETWORK=0; curl() { :; }; resolve_latest thunderbird en-US' _ "$ROOT/thunderbird_installer.sh"
+assert_fails "resolve_latest dies on locale mismatch" bash -c 'source "$1"; NO_NETWORK=0; curl() { printf "https://h/pub/thunderbird/releases/161.0/linux-x86_64/fr/thunderbird-161.0.tar.xz"; }; resolve_latest thunderbird en-US' _ "$ROOT/thunderbird_installer.sh"
+assert_fails "resolve_latest dies on channel/version mismatch" bash -c 'source "$1"; NO_NETWORK=0; curl() { printf "https://h/pub/thunderbird/releases/161.0/linux-x86_64/en-US/thunderbird-161.0.tar.xz"; }; resolve_latest thunderbird-esr en-US' _ "$ROOT/thunderbird_installer.sh"
+assert_fails "resolve_latest dies on foreign file name" bash -c 'source "$1"; NO_NETWORK=0; curl() { printf "https://h/pub/thunderbird/releases/161.0/linux-x86_64/en-US/evil.sh"; }; resolve_latest thunderbird en-US' _ "$ROOT/thunderbird_installer.sh"
+assert_eq "200" "$(curl() { printf 200; }; NO_NETWORK=0; http_status https://x)" "http_status returns curl status"
+assert_fails "http_status dies offline" http_status https://x
+
+printf 'ID=debian\n' >"$T/os-debian"; printf 'ID=ubuntu\nID_LIKE=debian\n' >"$T/os-ubuntu"
+printf 'ID="linuxmint"\nID_LIKE="ubuntu debian"\n' >"$T/os-mint"; printf 'ID=pop\nID_LIKE="ubuntu debian"\n' >"$T/os-pop"
+printf 'ID=devuan\n' >"$T/os-devuan"; printf 'ID=pureos\n' >"$T/os-pureos"
+printf 'ID=mychild\nID_LIKE="something ubuntu"\n' >"$T/os-child"
+printf 'ID=fedora\nID_LIKE="rhel"\n' >"$T/os-fedora"; printf 'ID=arch\n' >"$T/os-arch"
+for d in debian ubuntu mint pop devuan pureos child; do
+  assert_eq "Debian" "$(OS_RELEASE_FILE="$T/os-$d" distro_group)" "distro_group: $d is Debian"
+done
+for d in fedora arch; do
+  assert_eq "" "$(OS_RELEASE_FILE="$T/os-$d" distro_group)" "distro_group: $d is unsupported"
+done
+assert_eq "" "$(OS_RELEASE_FILE="$T/does-not-exist" distro_group)" "distro_group: missing file is unsupported"
+
+assert_fails "install_prereqs dies on unsupported distro" env OS_RELEASE_FILE="$T/os-fedora" bash -c 'source "$1"; install_prereqs thunderbird linux-x86_64/en-US/thunderbird-161.0.tar.xz' _ "$ROOT/thunderbird_installer.sh"
+out=$(OS_RELEASE_FILE="$T/os-debian" DRY_RUN=1 SUDO=(sudo) bash -c 'source "$1"; SUDO=(sudo); pkg_installed() { return 1; }; install_prereqs thunderbird linux-x86_64/en-US/thunderbird-128.0esr.tar.bz2' _ "$ROOT/thunderbird_installer.sh")
+assert_eq "+ sudo apt-get install -y menu debianutils gnupg bzip2" "$out" "install_prereqs plans apt incl. bzip2 for .bz2"
+out=$(OS_RELEASE_FILE="$T/os-debian" DRY_RUN=1 bash -c 'source "$1"; SUDO=(sudo); pkg_installed() { return 1; }; install_prereqs thunderbird linux-x86_64/en-US/thunderbird-161.0.tar.xz' _ "$ROOT/thunderbird_installer.sh")
+assert_eq "+ sudo apt-get install -y menu debianutils gnupg" "$out" "install_prereqs omits bzip2 for .xz"
+out=$(OS_RELEASE_FILE="$T/os-debian" DRY_RUN=1 bash -c 'source "$1"; SUDO=(sudo); pkg_installed() { [[ $1 != gnupg ]]; }; install_prereqs thunderbird linux-x86_64/en-US/thunderbird-161.0.tar.xz' _ "$ROOT/thunderbird_installer.sh")
+assert_eq "+ sudo apt-get install -y gnupg" "$out" "install_prereqs installs only missing packages"
+out=$(OS_RELEASE_FILE="$T/os-debian" DRY_RUN=1 bash -c 'source "$1"; SUDO=(sudo); pkg_installed() { return 0; }; install_prereqs thunderbird linux-x86_64/en-US/thunderbird-161.0.tar.xz' _ "$ROOT/thunderbird_installer.sh")
+assert_eq "" "$out" "install_prereqs does nothing when all present"
+assert_fails "install_prereqs dies when apt fails" env OS_RELEASE_FILE="$T/os-debian" bash -c 'source "$1"; SUDO=(false); pkg_installed() { return 1; }; install_prereqs thunderbird linux-x86_64/en-US/thunderbird-161.0.tar.xz' _ "$ROOT/thunderbird_installer.sh"
+
+# install_channel end to end against a fake mirror and temp dirs
+TB_ARCH=linux-x86_64/en-US/thunderbird-161.0.tar.xz
+mkdir -p "$T/mirror/tb/thunderbird/chrome/icons/default" "$T/mirror/$(dirname "$TB_ARCH")"
+printf '#!/bin/sh\necho thunderbird\n' >"$T/mirror/tb/thunderbird/thunderbird"; chmod +x "$T/mirror/tb/thunderbird/thunderbird"
+printf '[App]\nName=Thunderbird\n' >"$T/mirror/tb/thunderbird/application.ini"
+tar -C "$T/mirror/tb" -cJf "$T/mirror/$TB_ARCH" thunderbird
+(cd "$T/mirror" && sha512sum "$TB_ARCH" >SHA512SUMS); : >"$T/mirror/SHA512SUMS.asc"
+mkdir -p "$T/mirror-noini/thunderbird"; cp "$T/mirror/tb/thunderbird/thunderbird" "$T/mirror-noini/thunderbird/"
+mkdir -p "$T/mirror-noexec/thunderbird"; printf 'x' >"$T/mirror-noexec/thunderbird/thunderbird"; cp "$T/mirror/tb/thunderbird/application.ini" "$T/mirror-noexec/thunderbird/"
+
+ic_env() {
+  rm -rf "$T/ic"; mkdir -p "$T/ic/tmp" "$T/ic/inst" "$T/ic/bin" "$T/ic/apps"
+  : >"$T/ic/log"
+}
+ic_call() {
+  # runs install_channel in a subshell with all externals stubbed; $ICSRC is the archive served for the download
+  (
+    export TMPDIR="$T/ic/tmp" THUNDERBIRD_INSTALL_DIR="$T/ic/inst" BIN_DIR="$T/ic/bin" APPLICATIONS_DIR="$T/ic/apps"
+    export NO_NETWORK=0 NO_VERIFY=1 SCRIPT_DIR="$ROOT"
+    SUDO=(sudo_stub)
+    sudo_stub() { printf 'sudo %s\n' "$*" >>"$T/ic/log"; [[ $1 == chown ]] && return 0; "$@"; }
+    curl() {
+      local out= prev= a
+      for a in "$@"; do [[ $prev == -o ]] && out=$a; prev=$a; done
+      printf 'curl %s\n' "$*" >>"$T/ic/log"
+      [[ -n $out ]] || return 22
+      cp "${ICSRC:-$T/mirror/$TB_ARCH}" "$out"
+    }
+    http_status() { printf 'http_status %s\n' "$1" >>"$T/ic/log"; printf '%s' "${ICSTATUS:-200}"; }
+    fetch_sums() { printf 'fetch_sums %s %s\n' "$2" "$3" >>"$T/ic/log"; cp "${ICSUMS:-$T/mirror/SHA512SUMS}" "$1/SHA512SUMS"; : >"$1/SHA512SUMS.asc"; }
+    resolve_latest() { printf 'resolve_latest %s %s\n' "$1" "$2" >>"$T/ic/log"; RESOLVED_VERSION=161.0; RESOLVED_RELPATH=$TB_ARCH; }
+    install_prereqs() { printf 'install_prereqs %s %s\n' "$1" "$2" >>"$T/ic/log"; }
+    install_channel "$@"
+  )
+}
+
+ic_env
+ic_call thunderbird 161.0 en-US >"$T/ic/out" 2>&1; assert_eq "0" "$?" "install_channel succeeds on a good release"
+assert_eq "0" "$([[ -x $T/ic/inst/thunderbird/thunderbird && -f $T/ic/inst/thunderbird/application.ini ]]; echo $?)" "binary installed under THUNDERBIRD_INSTALL_DIR/channel"
+assert_eq "$T/ic/inst/thunderbird/thunderbird" "$(readlink "$T/ic/bin/thunderbird")" "symlink points at installed binary"
+assert_contains "$(cat "$T/ic/apps/thunderbird.desktop")" "Icon=$T/ic/inst/thunderbird/chrome/icons/default/default128.png" "desktop installed with icon path"
+assert_fails "no previous left after success" test -e "$T/ic/inst/thunderbird.previous"
+assert_eq "0" "$(find "$T/ic/tmp" -mindepth 1 | wc -l | tr -d ' ')" "staging removed after success"
+assert_contains "$(cat "$T/ic/log")" "install_prereqs thunderbird linux-x86_64/en-US/thunderbird-161.0.tar.xz" "prereqs receive the resolved extension"
+assert_contains "$(cat "$T/ic/log")" "https://download-installer.cdn.mozilla.net/pub/thunderbird/releases/161.0/linux-x86_64/en-US/thunderbird-161.0.tar.xz" "archive fetched from mirror base URL"
+assert_contains "$(cat "$T/ic/log")" "--proto =https" "download restricted to https"
+assert_contains "$(cat "$T/ic/log")" "http_status https://download-installer.cdn.mozilla.net" "HEAD check performed"
+assert_not_contains "$(cat "$T/ic/log")" "resolve_latest" "explicit version does not resolve latest"
+
+echo old >"$T/ic/inst/thunderbird/marker"
+ic_call thunderbird 161.0 en-US >/dev/null 2>&1; assert_eq "0" "$?" "install_channel upgrades over an existing install"
+assert_fails "upgrade replaced old tree" test -e "$T/ic/inst/thunderbird/marker"
+assert_fails "upgrade finalizes previous" test -e "$T/ic/inst/thunderbird.previous"
+
+ic_env
+ic_call thunderbird latest en-US >/dev/null 2>&1; assert_eq "0" "$?" "install_channel latest succeeds"
+assert_contains "$(cat "$T/ic/log")" "resolve_latest thunderbird en-US" "latest resolves the redirect"
+assert_contains "$(cat "$T/ic/log")" "fetch_sums 161.0 en-US" "latest fetches sums for the resolved version"
+
+ic_env; mkdir -p "$T/ic/inst/thunderbird"; echo keep >"$T/ic/inst/thunderbird/marker"
+printf '0000  %s\n' "$TB_ARCH" >"$T/bad-sums"
+ICSUMS="$T/bad-sums" ic_call thunderbird 161.0 en-US >/dev/null 2>&1; assert_eq "1" "$?" "checksum mismatch aborts install"
+assert_eq "keep" "$(cat "$T/ic/inst/thunderbird/marker")" "existing install untouched on checksum failure"
+assert_eq "0" "$(find "$T/ic/tmp" -mindepth 1 | wc -l | tr -d ' ')" "staging removed after failure"
+assert_fails "no symlink after failed verify" test -e "$T/ic/bin/thunderbird"
+
+ic_env
+ICSTATUS=404 ic_call thunderbird 161.0 en-US >"$T/ic/out" 2>&1; assert_eq "1" "$?" "HEAD 404 aborts install"
+assert_contains "$(cat "$T/ic/out")" "404" "HEAD failure reports the status"
+assert_not_contains "$(cat "$T/ic/log")" "curl -fL" "no download after failed HEAD"
+
+for bad in noini noexec; do
+  ic_env; mkdir -p "$T/ic/inst/thunderbird"; echo keep >"$T/ic/inst/thunderbird/marker"
+  tar -C "$T/mirror-$bad" -cJf "$T/bad-$bad.tar.xz" thunderbird
+  (cd "$T" && mkdir -p badsums-$bad/$(dirname "$TB_ARCH") && cp "bad-$bad.tar.xz" "badsums-$bad/$TB_ARCH" && cd badsums-$bad && sha512sum "$TB_ARCH" >SHA512SUMS)
+  ICSRC="$T/bad-$bad.tar.xz" ICSUMS="$T/badsums-$bad/SHA512SUMS" ic_call thunderbird 161.0 en-US >"$T/ic/out" 2>&1; assert_eq "1" "$?" "install_channel rejects archive ($bad)"
+  assert_eq "keep" "$(cat "$T/ic/inst/thunderbird/marker")" "existing install untouched ($bad)"
+  assert_eq "0" "$(find "$T/ic/tmp" -mindepth 1 | wc -l | tr -d ' ')" "staging removed ($bad)"
+done
+
+ic_env
+ARCH=aarch64 ic_call thunderbird 161.0 en-US >/dev/null 2>&1; assert_eq "1" "$?" "install_channel refuses non-x86_64"
+assert_eq "0" "$(find "$T/ic/tmp" -mindepth 1 | wc -l | tr -d ' ')" "arch refusal creates no staging"
+ic_call thunderbird ../../x en-US >/dev/null 2>&1; assert_eq "1" "$?" "install_channel rejects a bad version"
+ic_call thunderbird 161.0 ../x >/dev/null 2>&1; assert_eq "1" "$?" "install_channel rejects a bad locale"
+ic_call nightly 161.0 en-US >/dev/null 2>&1; assert_eq "1" "$?" "install_channel rejects an unknown channel"
+assert_eq "0" "$(find "$T/ic/inst" "$T/ic/bin" "$T/ic/apps" -mindepth 1 | wc -l | tr -d ' ')" "rejected input writes nothing"
+
+ic_env
+OUT=$(DRY_RUN=1 ic_call thunderbird 161.0 en-US 2>&1); assert_eq "0" "$?" "dry-run install_channel exits 0"
+assert_contains "$OUT" "curl -fL --proto =https" "dry-run prints the curl download"
+assert_contains "$OUT" "mv -- $T/ic/tmp/" "dry-run prints the mv swap from staging"
+assert_contains "$OUT" "/unpacked/thunderbird $T/ic/inst/thunderbird" "dry-run swap targets the channel dir"
+assert_contains "$OUT" "ln -sfn $T/ic/inst/thunderbird/thunderbird $T/ic/bin/thunderbird" "dry-run prints the symlink"
+assert_contains "$OUT" "tar -xf" "dry-run prints the extraction"
+assert_fails "dry-run creates no target directory" test -e "$T/ic/inst/thunderbird"
+assert_fails "dry-run creates no symlink" test -e "$T/ic/bin/thunderbird"
+assert_fails "dry-run installs no desktop file" test -e "$T/ic/apps/thunderbird.desktop"
+assert_not_contains "$(cat "$T/ic/log")" "curl " "dry-run never downloads the archive"
+assert_not_contains "$(cat "$T/ic/log")" "sudo " "dry-run runs nothing privileged"
+assert_eq "0" "$(find "$T/ic/tmp" -mindepth 1 | wc -l | tr -d ' ')" "dry-run leaves no staging"
+ic_env
+OUT=$(DRY_RUN=1 ic_call thunderbird latest en-US 2>&1); assert_eq "0" "$?" "dry-run latest exits 0"
+assert_contains "$OUT" "thunderbird-161.0.tar.xz" "dry-run latest names the resolved archive"
+assert_not_contains "$(cat "$T/ic/log")" "fetch_sums" "dry-run latest fetches no sums"
+assert_fails "dry-run latest creates no target" test -e "$T/ic/inst/thunderbird"
+
+rm -rf "$T6"
+unset T T6
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]
