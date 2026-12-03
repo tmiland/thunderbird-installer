@@ -161,5 +161,83 @@ ARCH=aarch64 assert_fails "aarch64 refused" require_x86_64
 ARCH=i686 assert_fails "i686 refused" require_x86_64
 assert_contains "$(ARCH=aarch64 bash -c 'source "$1"; require_x86_64' _ "$ROOT/thunderbird_installer.sh" 2>&1)" "x86_64" "arch refusal names x86_64"
 
+TMP=$(mktemp -d)
+KEYHOME=$(mktemp -d); chmod 700 "$KEYHOME"
+GNUPGHOME=$KEYHOME gpg --batch --pinentry-mode loopback --passphrase '' --quick-gen-key 'Thunderbird Test <test@example.invalid>' ed25519 sign 0 >/dev/null 2>&1
+GNUPGHOME=$KEYHOME gpg --armor --export >"$TMP/testkey.asc" 2>/dev/null
+TEST_FPR=$(GNUPGHOME=$KEYHOME gpg --with-colons --list-keys 2>/dev/null | awk -F: '/^fpr:/ { print $10; exit }')
+REL=linux-x86_64/en-US/thunderbird-161.0.tar.xz
+mkdir -p "$TMP/$(dirname "$REL")"; printf 'payload\n' >"$TMP/$REL"
+(cd "$TMP" && sha512sum "$REL" >SHA512SUMS)
+GNUPGHOME=$KEYHOME gpg --batch --detach-sign -o "$TMP/SHA512SUMS.asc" "$TMP/SHA512SUMS" 2>/dev/null
+KEY_FILE="$TMP/testkey.asc"
+WORK=$(mktemp -d)
+
+assert_eq "$TEST_FPR" "$(key_fingerprint "$TMP/testkey.asc")" "key_fingerprint reads primary fpr"
+assert_eq "14F26682D0916CDD81E37B6D61B7B526D98F0353" "$VERIFY_KEY_FPR" "VERIFY_KEY_FPR default is Mozilla's key"
+assert_fails "verify_key_pin rejects test key under Mozilla pin" verify_key_pin "$TMP/testkey.asc"
+VERIFY_KEY_FPR=$TEST_FPR
+(verify_key_pin "$TMP/testkey.asc") >/dev/null 2>&1; assert_eq "0" "$?" "verify_key_pin accepts pinned key"
+VERIFY_KEY_FPR=deadbeef assert_fails "verify_key_pin rejects other fingerprint" verify_key_pin "$TMP/testkey.asc"
+assert_contains "$(VERIFY_KEY_FPR=deadbeef bash -c 'source "$1"; verify_key_pin "$2"' _ "$ROOT/thunderbird_installer.sh" "$TMP/testkey.asc" 2>&1)" "key fingerprint" "pin failure names the step"
+assert_contains "$(VERIFY_KEY_FPR=deadbeef bash -c 'source "$1"; verify_key_pin "$2"' _ "$ROOT/thunderbird_installer.sh" "$TMP/testkey.asc" 2>&1)" "deadbeef" "pin failure names expected fingerprint"
+assert_contains "$(VERIFY_KEY_FPR=deadbeef bash -c 'source "$1"; verify_key_pin "$2"' _ "$ROOT/thunderbird_installer.sh" "$TMP/testkey.asc" 2>&1)" "$TEST_FPR" "pin failure names actual fingerprint"
+printf 'not a key\n' >"$TMP/junk.asc"
+assert_fails "verify_key_pin rejects non-key file" verify_key_pin "$TMP/junk.asc"
+
+(fetch_key "$WORK/fetched.asc") >/dev/null 2>&1; assert_eq "0" "$?" "fetch_key copies KEY_FILE"
+assert_eq "$(cat "$TMP/testkey.asc")" "$(cat "$WORK/fetched.asc")" "fetch_key content matches"
+assert_fails "fetch_key offline without KEY_FILE dies" env -u KEY_FILE NO_NETWORK=1 bash -c 'source "$1"; fetch_key "$2"' _ "$ROOT/thunderbird_installer.sh" "$WORK/x.asc"
+EMPTY_KEY=$(mktemp)
+assert_fails "fetch_key rejects empty KEY_FILE" env KEY_FILE="$EMPTY_KEY" bash -c 'source "$1"; fetch_key "$2"' _ "$ROOT/thunderbird_installer.sh" "$WORK/y.asc"
+rm -f "$EMPTY_KEY"
+
+(verify_checksum "$TMP" "$TMP/SHA512SUMS" "$REL") >/dev/null 2>&1; assert_eq "0" "$?" "verify_checksum passes on good file"
+assert_fails "verify_checksum rejects path absent from sums" verify_checksum "$TMP" "$TMP/SHA512SUMS" linux-x86_64/en-US/other.tar.xz
+printf 'tampered\n' >"$TMP/$REL"
+assert_fails "verify_checksum rejects mutated file" verify_checksum "$TMP" "$TMP/SHA512SUMS" "$REL"
+assert_contains "$( (verify_checksum "$TMP" "$TMP/SHA512SUMS" "$REL") 2>&1)" "checksum" "checksum failure names the step"
+printf 'payload\n' >"$TMP/$REL"
+
+OUTER_HOME=/nonexistent-gnupghome
+(GNUPGHOME=$OUTER_HOME verify_signature "$WORK/gh1" "$TMP/testkey.asc" "$TMP/SHA512SUMS" "$TMP/SHA512SUMS.asc") >/dev/null 2>&1; assert_eq "0" "$?" "verify_signature passes on good signature"
+GNUPGHOME=$OUTER_HOME bash -c 'source "$1"; verify_signature "$2" "$3" "$4" "$5" >/dev/null 2>&1; printf "%s" "$GNUPGHOME"' _ "$ROOT/thunderbird_installer.sh" "$WORK/gh2" "$TMP/testkey.asc" "$TMP/SHA512SUMS" "$TMP/SHA512SUMS.asc" >"$WORK/gh_after"
+assert_eq "$OUTER_HOME" "$(cat "$WORK/gh_after")" "verify_signature restores GNUPGHOME"
+env -u GNUPGHOME bash -c 'source "$1"; verify_signature "$2" "$3" "$4" "$5" >/dev/null 2>&1; printf "%s" "${GNUPGHOME-unset}"' _ "$ROOT/thunderbird_installer.sh" "$WORK/gh3" "$TMP/testkey.asc" "$TMP/SHA512SUMS" "$TMP/SHA512SUMS.asc" >"$WORK/gh_after"
+assert_eq "unset" "$(cat "$WORK/gh_after")" "verify_signature does not leak GNUPGHOME"
+cp "$TMP/SHA512SUMS" "$TMP/SHA512SUMS.good"
+printf '0000  evil\n' >>"$TMP/SHA512SUMS"
+assert_fails "verify_signature rejects mutated sums" verify_signature "$WORK/gh4" "$TMP/testkey.asc" "$TMP/SHA512SUMS" "$TMP/SHA512SUMS.asc"
+assert_contains "$( (verify_signature "$WORK/gh4" "$TMP/testkey.asc" "$TMP/SHA512SUMS" "$TMP/SHA512SUMS.asc") 2>&1)" "signature" "signature failure names the step"
+(NO_VERIFY=1 verify_release "$TMP" "$REL") >/dev/null 2>&1; assert_eq "0" "$?" "NO_VERIFY skips signature (sums line still matches)"
+assert_fails "verify_release rejects mutated sums signature" verify_release "$TMP" "$REL"
+mv "$TMP/SHA512SUMS.good" "$TMP/SHA512SUMS"
+assert_fails "verify_signature rejects missing asc" verify_signature "$WORK/gh5" "$TMP/testkey.asc" "$TMP/SHA512SUMS" "$TMP/missing.asc"
+
+(verify_release "$TMP" "$REL") >/dev/null 2>&1; assert_eq "0" "$?" "verify_release passes with valid key, sig and checksum"
+assert_eq "0" "$([[ -s $TMP/mozilla-releases.asc ]]; echo $?)" "verify_release stores key in dir"
+assert_fails "verify_release rejects wrong pin" env KEY_FILE="$TMP/testkey.asc" VERIFY_KEY_FPR=deadbeef bash -c 'source "$1"; verify_release "$2" "$3"' _ "$ROOT/thunderbird_installer.sh" "$TMP" "$REL"
+assert_contains "$(env KEY_FILE="$TMP/testkey.asc" VERIFY_KEY_FPR=deadbeef bash -c 'source "$1"; verify_release "$2" "$3"' _ "$ROOT/thunderbird_installer.sh" "$TMP" "$REL" 2>&1)" "key fingerprint mismatch" "verify_release wrong pin fails at pin step"
+assert_contains "$( (NO_VERIFY=1 verify_release "$TMP" "$REL") 2>&1)" "NO_VERIFY" "NO_VERIFY prints a warning"
+printf 'tampered\n' >"$TMP/$REL"
+assert_fails "verify_release rejects mutated file" verify_release "$TMP" "$REL"
+assert_fails "NO_VERIFY still checks checksum" env NO_VERIFY=1 bash -c 'source "$1"; verify_release "$2" "$3"' _ "$ROOT/thunderbird_installer.sh" "$TMP" "$REL"
+printf 'payload\n' >"$TMP/$REL"
+assert_fails "missing gpg dies" env GPG=/nonexistent/gpg bash -c 'source "$1"; verify_release "$2" "$3"' _ "$ROOT/thunderbird_installer.sh" "$TMP" "$REL"
+assert_contains "$( (GPG=/nonexistent/gpg verify_release "$TMP" "$REL") 2>&1)" "gpg" "missing gpg error names gpg"
+
+curl() { return 22; }
+assert_fails "fetch_sums fails when curl fails" fetch_sums "$WORK/dl" 161.0 en-US
+unset -f curl
+assert_contains "$(NO_NETWORK=0 bash -c 'source "$1"; curl() { return 22; }; fetch_sums "$2" 161.0 en-US' _ "$ROOT/thunderbird_installer.sh" "$WORK/dl2" 2>&1)" "161.0" "fetch_sums error names the version"
+assert_contains "$(NO_NETWORK=0 bash -c 'source "$1"; curl() { return 22; }; fetch_sums "$2" 161.0 en-US' _ "$ROOT/thunderbird_installer.sh" "$WORK/dl2" 2>&1)" "SHA512SUMS" "fetch_sums error names the file"
+assert_fails "fetch_sums offline dies" fetch_sums "$WORK/dl3" 161.0 en-US
+mkdir -p "$WORK/mirror/161.0/linux-x86_64/en-US"
+cp "$TMP/SHA512SUMS" "$TMP/SHA512SUMS.asc" "$WORK/mirror/161.0/linux-x86_64/en-US/"
+NO_NETWORK=0 DOWNLOAD_BASE_URL="file://$WORK/mirror" bash -c 'source "$1"; fetch_sums "$2" 161.0 en-US' _ "$ROOT/thunderbird_installer.sh" "$WORK/dl4" >/dev/null 2>&1
+assert_eq "0" "$([[ -s $WORK/dl4/SHA512SUMS && -s $WORK/dl4/SHA512SUMS.asc ]]; echo $?)" "fetch_sums downloads both files"
+unset KEY_FILE
+rm -rf "$TMP" "$KEYHOME" "$WORK"
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]
