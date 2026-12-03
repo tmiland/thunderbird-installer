@@ -154,6 +154,40 @@ infer_channel() {
   fi
 }
 
+require_x86_64() {
+  local arch=${ARCH:-$(uname -m)}
+  [[ $arch == x86_64 ]] || die "unsupported architecture '$arch': only x86_64 is supported"
+}
+
+latest_url() {
+  printf '%s/?product=%s-latest&os=linux64&lang=%s\n' "$DOWNLOAD_REDIRECT" "$1" "$2"
+}
+
+archive_dir() {
+  printf '%s/%s/linux-x86_64/%s\n' "$DOWNLOAD_BASE_URL" "$1" "$2"
+}
+
+sums_path() {
+  local sums=$1 version=$2 lang=$3 line path prefix
+  prefix="linux-x86_64/$lang/thunderbird-$version.tar."
+  while IFS= read -r line; do
+    path=${line#*[[:space:]]}
+    path=${path#"${path%%[![:space:]]*}"}
+    path=${path#\*}
+    case $path in
+      "$prefix"xz | "$prefix"bz2)
+        printf '%s\n' "$path"
+        return 0
+        ;;
+    esac
+  done <<<"$sums"
+  return 1
+}
+
+archive_url() {
+  printf '%s/%s\n' "$(archive_dir "$1" "$2")" "${3##*/}"
+}
+
 LANG_TABLE=(
   "English (US)               lang=en-US"
   "Albanian                   lang=sq"

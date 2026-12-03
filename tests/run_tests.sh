@@ -129,5 +129,37 @@ EMPTY_DIR=$(mktemp -d); : >"$EMPTY_DIR/thunderbird.json"
 assert_fails "load_releases aborts on empty fetch response" env NO_NETWORK=0 PRODUCT_DETAILS_URL="file://$EMPTY_DIR" bash -c 'source "$1"; load_releases' _ "$ROOT/thunderbird_installer.sh"
 rm -rf "$EMPTY_DIR"
 
+SUMS_XZ=$(cat <<'EOS'
+aaaa1111  linux-x86_64/en-US/thunderbird-161.0.tar.xz
+bbbb2222  linux-x86_64/nb-NO/thunderbird-161.0.tar.xz
+cccc3333  linux-x86_64/en-US/thunderbird-161.0.1.tar.xz
+dddd4444  linux-i686/fr/thunderbird-161.0.tar.xz
+EOS
+)
+SUMS_BZ2=$(cat <<'EOS'
+eeee5555  linux-x86_64/en-US/thunderbird-128.11.1esr.tar.bz2
+ffff6666  linux-x86_64/nb-NO/thunderbird-128.11.1esr.tar.bz2
+EOS
+)
+assert_eq "https://download.mozilla.org/?product=thunderbird-latest&os=linux64&lang=en-US" "$(latest_url thunderbird en-US)" "stable product URL"
+assert_eq "https://download.mozilla.org/?product=thunderbird-esr-latest&os=linux64&lang=nb-NO" "$(latest_url thunderbird-esr nb-NO)" "esr product URL"
+assert_eq "https://download.mozilla.org/?product=thunderbird-beta-latest&os=linux64&lang=en-US" "$(latest_url thunderbird-beta en-US)" "beta product URL"
+assert_eq "https://download-installer.cdn.mozilla.net/pub/thunderbird/releases/153.8.0esr/linux-x86_64/en-US" "$(archive_dir 153.8.0esr en-US)" "archive dir"
+assert_eq "linux-x86_64/en-US/thunderbird-128.11.1esr.tar.bz2" "$(sums_path "$SUMS_BZ2" 128.11.1esr en-US)" "bz2 filename from sums"
+assert_eq "linux-x86_64/nb-NO/thunderbird-128.11.1esr.tar.bz2" "$(sums_path "$SUMS_BZ2" 128.11.1esr nb-NO)" "bz2 second locale"
+assert_eq "linux-x86_64/en-US/thunderbird-161.0.tar.xz" "$(sums_path "$SUMS_XZ" 161.0 en-US)" "xz filename from sums"
+assert_eq "linux-x86_64/nb-NO/thunderbird-161.0.tar.xz" "$(sums_path "$SUMS_XZ" 161.0 nb-NO)" "xz second locale"
+assert_fails "missing locale in sums fails" sums_path "$SUMS_XZ" 161.0 fr
+assert_eq "" "$(sums_path "$SUMS_XZ" 161.0 fr)" "missing locale prints nothing"
+assert_fails "missing version in sums fails" sums_path "$SUMS_XZ" 160.0 en-US
+assert_fails "version prefix does not match" sums_path "$SUMS_XZ" 161 en-US
+assert_fails "dot in version is literal" sums_path "$SUMS_XZ" 161x0 en-US
+assert_fails "empty sums fails" sums_path "" 161.0 en-US
+assert_eq "https://download-installer.cdn.mozilla.net/pub/thunderbird/releases/161.0/linux-x86_64/nb-NO/thunderbird-161.0.tar.xz" "$(archive_url 161.0 nb-NO linux-x86_64/nb-NO/thunderbird-161.0.tar.xz)" "archive url uses basename"
+ARCH=x86_64 require_x86_64; assert_eq "0" "$?" "x86_64 accepted"
+ARCH=aarch64 assert_fails "aarch64 refused" require_x86_64
+ARCH=i686 assert_fails "i686 refused" require_x86_64
+assert_contains "$(ARCH=aarch64 bash -c 'source "$1"; require_x86_64' _ "$ROOT/thunderbird_installer.sh" 2>&1)" "x86_64" "arch refusal names x86_64"
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]]
