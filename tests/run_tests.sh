@@ -239,10 +239,14 @@ unset -f curl
 assert_contains "$(NO_NETWORK=0 bash -c 'source "$1"; curl() { return 22; }; fetch_sums "$2" 161.0 en-US' _ "$ROOT/thunderbird_installer.sh" "$WORK/dl2" 2>&1)" "161.0" "fetch_sums error names the version"
 assert_contains "$(NO_NETWORK=0 bash -c 'source "$1"; curl() { return 22; }; fetch_sums "$2" 161.0 en-US' _ "$ROOT/thunderbird_installer.sh" "$WORK/dl2" 2>&1)" "SHA512SUMS" "fetch_sums error names the file"
 assert_fails "fetch_sums offline dies" fetch_sums "$WORK/dl3" 161.0 en-US
-mkdir -p "$WORK/mirror/161.0/linux-x86_64/en-US"
-cp "$TMP/SHA512SUMS" "$TMP/SHA512SUMS.asc" "$WORK/mirror/161.0/linux-x86_64/en-US/"
+mkdir -p "$WORK/mirror/161.0"
+cp "$TMP/SHA512SUMS" "$TMP/SHA512SUMS.asc" "$WORK/mirror/161.0/"
 NO_NETWORK=0 DOWNLOAD_BASE_URL="file://$WORK/mirror" bash -c 'source "$1"; fetch_sums "$2" 161.0 en-US' _ "$ROOT/thunderbird_installer.sh" "$WORK/dl4" >/dev/null 2>&1
 assert_ok "fetch_sums downloads both files" test -s "$WORK/dl4/SHA512SUMS" -a -s "$WORK/dl4/SHA512SUMS.asc"
+FS_URLS=$(NO_NETWORK=0 bash -c 'source "$1"; curl() { local o="" p="" a; for a in "$@"; do [[ $p == -o ]] && o=$a; [[ $a == http* ]] && printf "%s\n" "$a"; p=$a; done; : >"$o"; }; fetch_sums "$2" 161.0 en-US' _ "$ROOT/thunderbird_installer.sh" "$WORK/dl5")
+assert_contains "$FS_URLS" "https://download-installer.cdn.mozilla.net/pub/thunderbird/releases/161.0/SHA512SUMS" "fetch_sums requests the release-root SHA512SUMS"
+assert_contains "$FS_URLS" "https://download-installer.cdn.mozilla.net/pub/thunderbird/releases/161.0/SHA512SUMS.asc" "fetch_sums requests the release-root SHA512SUMS.asc"
+assert_not_contains "$FS_URLS" "linux-x86_64" "fetch_sums URLs have no platform/locale directory"
 
 BHOME=$(mktemp -d); chmod 700 "$BHOME"
 GNUPGHOME=$BHOME gpg --batch --pinentry-mode loopback --passphrase '' --quick-gen-key 'Attacker <evil@example.invalid>' ed25519 sign 0 >/dev/null 2>&1
@@ -847,10 +851,13 @@ out=$( (fetch_key() { die "keyserver down"; }; http_status() { printf 200; }; ve
 assert_contains "$out" "keyserver down" "key fetch failure reason is reported"
 out=$( (verify_key_pin() { die "fingerprint mismatch"; }; http_status() { printf 200; }; fetch_key() { :; }; resolve_latest() { RESOLVED_VERSION=$(channel_version "$1"); }; check_upstream) 2>&1); assert_eq "1" "$?" "check fails when the key pin fails"
 out=$( (VERSIONS_JSON='{"LATEST_THUNDERBIRD_VERSION":"banana"}'; load_versions() { :; }; http_status() { printf 200; }; fetch_key() { :; }; verify_key_pin() { :; }; resolve_latest() { :; }; check_upstream) 2>&1); assert_eq "1" "$?" "check fails on an invalid JSON version"
-out=$( (http_status() { printf '%s\n' "$1" >>"$T10/c10-urls"; printf 200; }; fetch_key() { :; }; verify_key_pin() { :; }; resolve_latest() { RESOLVED_VERSION=$(channel_version "$1"); }; check_upstream) 2>&1)
+out=$( (http_status() { printf '%s\n' "$1" >>"$T10/c10-urls"; printf 200; }; fetch_key() { :; }; verify_key_pin() { :; }; resolve_latest() { RESOLVED_VERSION=$(channel_version "$1"); RESOLVED_RELPATH=linux-x86_64/$2/thunderbird-$RESOLVED_VERSION.tar.xz; }; check_upstream) 2>&1)
 assert_contains "$(cat "$T10/c10-urls")" "product=thunderbird-esr-latest&os=linux64&lang=en-US" "check HEADs the esr latest URL"
-assert_contains "$(cat "$T10/c10-urls")" "/releases/153.8.0esr/linux-x86_64/en-US/SHA512SUMS.asc" "check HEADs SHA512SUMS.asc for the JSON version"
-assert_contains "$(cat "$T10/c10-urls")" "/releases/162.0b3/linux-x86_64/en-US/SHA512SUMS" "check HEADs SHA512SUMS for beta"
+assert_contains "$(cat "$T10/c10-urls")" "/releases/153.8.0esr/SHA512SUMS.asc" "check HEADs the release-root SHA512SUMS.asc for the JSON version"
+assert_contains "$(cat "$T10/c10-urls")" "/releases/162.0b3/SHA512SUMS" "check HEADs the release-root SHA512SUMS for beta"
+assert_not_contains "$(grep SHA512SUMS "$T10/c10-urls")" "linux-x86_64" "check sums URLs have no platform/locale directory"
+assert_contains "$(cat "$T10/c10-urls")" "/releases/161.0/linux-x86_64/en-US/thunderbird-161.0.tar.xz" "check HEADs the resolved archive"
+assert_contains "$(cat "$T10/c10-urls")" "/releases/153.8.0esr/linux-x86_64/en-US/thunderbird-153.8.0esr.tar.xz" "check HEADs the esr archive"
 rm -f "$T10/c10-urls"
 
 out=$(env NO_NETWORK=1 VERSIONS_FILE="$VERSIONS_FILE" bash "$ROOT/thunderbird_installer.sh" --check 2>&1 </dev/null); assert_eq "1" "$?" "script --check offline exits 1"
@@ -865,7 +872,8 @@ assert_contains "$out" "download.mozilla.org/?product=thunderbird-latest" "lates
 assert_contains "$out" "161.0" "latest dry run prints the JSON version"
 assert_not_contains "$out" "curl:" "latest dry run shows no curl error"
 out=$(d10 --dry-run -rl 128.11.1esr --lang fr); assert_eq "0" "$?" "script --dry-run -rl esr offline exits 0"
-assert_contains "$out" "releases/128.11.1esr/linux-x86_64/fr/SHA512SUMS" "explicit dry run prints the archive directory"
+assert_contains "$out" "releases/128.11.1esr/SHA512SUMS" "explicit dry run prints the release-root sums URL"
+assert_contains "$out" "releases/128.11.1esr/linux-x86_64/fr/thunderbird-128.11.1esr.tar.xz" "explicit dry run prints the archive URL"
 assert_fails "dry run creates no install dir" test -e "$T10/opt"
 assert_fails "dry run creates no bin dir" test -e "$T10/bin"
 assert_fails "dry run creates no applications dir" test -e "$T10/apps"
